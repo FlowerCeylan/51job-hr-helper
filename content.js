@@ -1,6 +1,7 @@
 (function initRinoHrHelper() {
-  if (window.__RINO_HR_HELPER_LOADED__) return;
-  window.__RINO_HR_HELPER_LOADED__ = true;
+  const runtimeId = chrome.runtime?.id || 'local';
+  if (window.__RINO_HR_HELPER_ACTIVE__ === runtimeId) return;
+  window.__RINO_HR_HELPER_ACTIVE__ = runtimeId;
 
   // 注入高亮样式与卡片徽章样式
   (function injectStyles() {
@@ -205,7 +206,8 @@
   function extractOuterFields(outerCard, infoContent) {
     try {
       const actionWords = new Set([
-        '立即沟通', '打招呼', '查看简历', '下载简历', '收藏', '已收藏',
+        '立即沟通', '立即Hi聊', 'Hi聊', '电话沟通', '偏好接电话',
+        '打招呼', '查看简历', '下载简历', '收藏', '已收藏',
         '不感兴趣', '转发', '备注', '标记', '邀约', '发消息', '继续沟通',
         '匹配', '定位当前页', '展开', '收起', '更多', '精选'
       ]);
@@ -410,6 +412,7 @@
       educations.map(e => `${e.school}${e.major}`).join('|')
     ].join('::');
     const uid = `${name}_${simpleHash(rawSignature)}`;
+    card.removeAttribute('data-rino-id');
     card.setAttribute('data-rino-uid', uid);
 
     let score = 60 + matchedGood.length * 10 - matchedBad.length * 25;
