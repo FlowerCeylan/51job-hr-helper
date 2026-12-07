@@ -61,6 +61,7 @@ let currentConfig = {
 
 let isScanning = false;
 let autoScanTimer = null;
+let lastPageSignature = '';
 
 // 从存储读取用户配置
 chrome.storage.local.get(['goodKeywords', 'badKeywords', 'autoCollect'], (res) => {
@@ -74,8 +75,10 @@ function clearHighlights(root) {
   const marks = root.querySelectorAll('mark.rino-mark-good, mark.rino-mark-bad');
   marks.forEach((mark) => {
     const parent = mark.parentNode;
-    parent.replaceChild(document.createTextNode(mark.textContent), mark);
-    parent.normalize();
+    if (parent) {
+      parent.replaceChild(document.createTextNode(mark.textContent), mark);
+      parent.normalize();
+    }
   });
   const oldBadges = root.querySelectorAll('.rino-card-badge');
   oldBadges.forEach((b) => b.remove());
@@ -95,6 +98,7 @@ function highlightKeywords(root, goodList, badList) {
       if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
       const tag = node.parentElement?.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'MARK') return NodeFilter.FILTER_REJECT;
+      if (node.parentElement?.classList?.contains('rino-card-badge')) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     }
   });
@@ -142,7 +146,9 @@ function highlightKeywords(root, goodList, badList) {
     if (lastIdx < text.length) {
       frag.appendChild(document.createTextNode(text.slice(lastIdx)));
     }
-    textNode.parentNode.replaceChild(frag, textNode);
+    if (textNode.parentNode) {
+      textNode.parentNode.replaceChild(frag, textNode);
+    }
   });
 
   return {
@@ -151,9 +157,18 @@ function highlightKeywords(root, goodList, badList) {
   };
 }
 
+// 简单字符串哈希（用于指纹兜底，绝不碰撞）
+function simpleHash(str) {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash).toString(36);
+}
+
 // 解析单张候选人卡片 DOM
 function parseCandidateCard(card, index) {
-  // 清除旧高亮后重新计算
   clearHighlights(card);
   const { matchedGood, matchedBad } = highlightKeywords(
     card,
@@ -162,17 +177,17 @@ function parseCandidateCard(card, index) {
   );
 
   // 1. 基本头信息
-  const nameEl = card.querySelector('.firstline .name');
-  const name = nameEl?.getAttribute('title')?.trim() || nameEl?.textContent?.trim() || '未知';
-  const activeStatus = card.querySelector('.firstline .active')?.textContent?.trim() || '';
+  const nameEl = card.querySelector('.firstline .name') || card.querySelector('.name');
+  const name = nameEl?.getAttribute('title')?.trim() || nameEl?.textContent?.trim() || `候选人#${index + 1}`;
+  const activeStatus = card.querySelector('.firstline .active, .active')?.textContent?.trim() || '';
   const jobStatus = card.querySelector('.behavior_label')?.textContent?.trim() || '';
   const isSelected = !!card.querySelector('.label_selected');
-  const hasAttachment = !!card.querySelector('img[title="已上传附件简历"]');
+  const hasAttachment = !!card.querySelector('img[title*="附件"]');
 
   // 2. 年龄 | 经验 | 学历 | 城市
-  const metaDiv = card.querySelector('.detail > div:last-child');
-  const metaTitle = metaDiv?.getAttribute('title') || '';
-  const metaSpans = Array.from(card.querySelectorAll('.detail > div:last-child p span'))
+  const metaDiv = card.querySelector('.detail > div[title]') || card.querySelector('.detail > div:last-child');
+  const metaTitle = metaDiv?.getAttribute('title')?.trim() || '';
+  const metaSpans = Array.from(card.querySelectorAll('.detail p span'))
     .map(s => s.textContent.trim())
     .filter(Boolean);
 
@@ -211,17 +226,21 @@ function parseCandidateCard(card, index) {
     return { time, school, major, schoolTag };
   });
 
-  // 生成全局唯一指纹（用于跨页自动去重）
-  const firstCompany = works[0]?.company || '';
-  const firstSchool = educations[0]?.school || '';
-  const uid = `${name}_${metaSummary}_${firstCompany}_${firstSchool}`.replace(/\s+/g, '');
+  // 生成高可靠唯一指纹（结合核心字段 + 整卡文本哈希，防止同名同条件被误覆盖）
+  const rawSignature = [
+    name,
+    metaSummary,
+    works.map(w => `${w.company}${w.job}${w.time}`).join('|'),
+    educations.map(e => `${e.school}${e.major}`).join('|')
+  ].join('::');
+  const uid = `${name}_${simpleHash(rawSignature)}`;
   card.setAttribute('data-rino-uid', uid);
 
   // 5. 计算推荐匹配分
   let score = 60 + matchedGood.length * 10 - matchedBad.length * 25;
   if (isSelected) score += 5;
   if (jobStatus.includes('急切')) score += 5;
-  if (educations.some(e => e.schoolTag.includes('985') || e.schoolTag.includes('211'))) score += 8;
+  if (educations.some(e => e.schoolTag.includes('985') || e.schoolTag.includes('211') || e.schoolTag.includes('双一流'))) score += 8;
   score = Math.max(0, Math.min(100, score));
 
   // 在原网页卡片名字旁插入匹配度徽章
@@ -263,51 +282,55 @@ function scanAllCards() {
     const cards = Array.from(document.querySelectorAll('.info_content'));
     return cards.map((card, idx) => parseCandidateCard(card, idx));
   } finally {
-    // 延迟释放锁，防止自身修改 DOM 触发 MutationObserver 死循环
-    setTimeout(() => { isScanning = false; }, 150);
+    setTimeout(() => { isScanning = false; }, 250);
   }
 }
 
-// 监听 DOM 变化：实现翻页自动采集
+// 计算当前页所有卡片的联合签名（判断页面数据是否真的翻页刷新了）
+function getCurrentPageSignature() {
+  const cards = Array.from(document.querySelectorAll('.info_content'));
+  if (cards.length === 0) return '';
+  return cards.map(c => {
+    const n = c.querySelector('.name')?.textContent?.trim() || '';
+    const m = c.querySelector('.detail > div:last-child')?.textContent?.trim() || '';
+    const w = c.querySelector('.company_name')?.textContent?.trim() || '';
+    return `${n}|${m}|${w}`;
+  }).join(';;');
+}
+
+// 监听 DOM 变化：同时捕获节点增删 + Vue 原地复用修改文字
 const observer = new MutationObserver((mutations) => {
   if (isScanning || !currentConfig.autoCollect) return;
 
-  // 检查新增节点中是否包含候选人卡片或列表刷新
-  let hasCardChange = false;
-  for (const m of mutations) {
-    if (m.addedNodes.length > 0) {
-      for (const node of m.addedNodes) {
-        if (node.nodeType === 1 && (
-          node.classList?.contains('info_content') ||
-          node.querySelector?.('.info_content')
-        )) {
-          hasCardChange = true;
-          break;
-        }
-      }
-    }
-    if (hasCardChange) break;
-  }
+  // 忽略我们自己插件插入的 mark 和 badge 变动
+  const isExternalMutation = mutations.some((m) => {
+    const targetEl = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+    if (!targetEl) return false;
+    if (targetEl.closest('.rino-card-badge') || targetEl.tagName === 'MARK') return false;
+    return !!targetEl.closest('.info_content') || !!targetEl.querySelector?.('.info_content');
+  });
 
-  if (hasCardChange) {
-    clearTimeout(autoScanTimer);
-    // 防抖 600ms，等待 Vue 完整渲染完本页 30 张卡片后统一抓取
-    autoScanTimer = setTimeout(() => {
-      const list = scanAllCards();
-      if (list.length > 0) {
-        chrome.runtime.sendMessage({
-          type: 'AUTO_COLLECTED_BATCH',
-          candidates: list
-        }).catch(() => {
-          // 侧边栏未打开时静默忽略通信报错，或者直接存入 storage
-          mergeIntoStorageDirectly(list);
-        });
-      }
-    }, 600);
-  }
+  if (!isExternalMutation) return;
+
+  clearTimeout(autoScanTimer);
+  // 防抖 700ms，等 Vue 完整渲染完新的一页后再比对签名
+  autoScanTimer = setTimeout(() => {
+    const newSig = getCurrentPageSignature();
+    if (!newSig || newSig === lastPageSignature) return;
+
+    lastPageSignature = newSig;
+    const list = scanAllCards();
+    if (list.length > 0) {
+      chrome.runtime.sendMessage({
+        type: 'AUTO_COLLECTED_BATCH',
+        candidates: list
+      }).catch(() => {
+        mergeIntoStorageDirectly(list);
+      });
+    }
+  }, 700);
 });
 
-// 当侧边栏未打开时，后台静默合并进 storage
 function mergeIntoStorageDirectly(newList) {
   chrome.storage.local.get(['candidatePool'], (res) => {
     const pool = res.candidatePool || [];
@@ -319,7 +342,8 @@ function mergeIntoStorageDirectly(newList) {
 
 observer.observe(document.body, {
   childList: true,
-  subtree: true
+  subtree: true,
+  characterData: true
 });
 
 // 监听来自 SidePanel 的指令
@@ -328,6 +352,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.config) {
       currentConfig = { ...currentConfig, ...msg.config };
     }
+    lastPageSignature = getCurrentPageSignature();
     const list = scanAllCards();
     sendResponse({ success: true, candidates: list, url: window.location.href });
   } else if (msg.type === 'UPDATE_CONFIG') {
