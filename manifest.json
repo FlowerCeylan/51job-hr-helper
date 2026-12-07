@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "前程无忧 HR 筛人助手",
-  "version": "1.2.2",
+  "version": "1.0.0",
   "description": "自动提取前程无忧人才搜索卡片信息、关键词高亮、智能打分与一键导出 CSV",
   "permissions": [
     "sidePanel",
