@@ -1,7 +1,24 @@
 (function initRinoHrHelper() {
   const runtimeId = chrome.runtime?.id || 'local';
-  if (window.__RINO_HR_HELPER_ACTIVE__ === runtimeId) return;
-  window.__RINO_HR_HELPER_ACTIVE__ = runtimeId;
+  const scriptToken = `${runtimeId}:1.1.0`;
+  if (window.__RINO_HR_HELPER_ACTIVE__ === scriptToken) return;
+  if (typeof window.__RINO_CLEANUP__ === 'function') {
+    try { window.__RINO_CLEANUP__(); } catch (_) {}
+  }
+  window.__RINO_HR_HELPER_ACTIVE__ = scriptToken;
+
+  const Common = globalThis.RinoCommon || {};
+  const normalizeSpace = Common.normalizeSpace || ((s) => String(s ?? '').replace(/\s+/g, ' ').trim());
+  const simpleHash = Common.simpleHash || ((str) => {
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+      hash = ((hash << 5) - hash) + str.charCodeAt(i);
+      hash |= 0;
+    }
+    return Math.abs(hash).toString(36);
+  });
+  const computeCandidateUid = Common.computeCandidateUid;
+  const calculateCandidateScore = Common.calculateCandidateScore;
 
   // 注入高亮样式与卡片徽章样式
   (function injectStyles() {
@@ -54,13 +71,19 @@
         border-radius: 8px;
         transition: outline 0.3s ease;
       }
+      .rino-chat-highlight {
+        outline: 2px solid #10b981 !important;
+        outline-offset: 3px;
+        border-radius: 6px;
+        box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.2);
+      }
     `;
     (document.head || document.documentElement).appendChild(style);
   })();
 
   let currentConfig = {
-    goodKeywords: ['高分子', '材料', '发泡', '化工', '工艺', '211', '985'],
-    badKeywords: ['外包', '销售', '保险'],
+    goodKeywords: [...(Common.DEFAULT_CONFIG?.goodKeywords || ['高分子', '材料', '发泡', '化工', '工艺', '211', '985'])],
+    badKeywords: [...(Common.DEFAULT_CONFIG?.badKeywords || ['外包', '销售', '保险'])],
     autoCollect: true
   };
 
@@ -75,13 +98,16 @@
     if (typeof res.autoCollect === 'boolean') currentConfig.autoCollect = res.autoCollect;
   });
 
-  // 监听存储配置同步变化（比如侧边栏修改了关键词或开关）
-  chrome.storage.onChanged.addListener((changes, area) => {
+  // 监听存储配置同步变化（具名函数以便清理，避免重注入泄漏）
+  const onStorageChanged = (changes, area) => {
     if (area !== 'local') return;
     if (changes.goodKeywords) currentConfig.goodKeywords = Array.isArray(changes.goodKeywords.newValue) ? changes.goodKeywords.newValue : [];
     if (changes.badKeywords) currentConfig.badKeywords = Array.isArray(changes.badKeywords.newValue) ? changes.badKeywords.newValue : [];
     if (changes.autoCollect) currentConfig.autoCollect = !!changes.autoCollect.newValue;
-  });
+  };
+  chrome.storage.onChanged.addListener(onStorageChanged);
+
+  // ==================== 无损文本节点高亮 ====================
 
   function clearHighlights(root) {
     const marks = root.querySelectorAll('mark.rino-mark-good, mark.rino-mark-bad');
@@ -92,8 +118,7 @@
         parent.normalize();
       }
     });
-    const oldBadges = root.querySelectorAll('.rino-card-badge');
-    oldBadges.forEach((b) => b.remove());
+    root.querySelectorAll('.rino-card-badge').forEach((b) => b.remove());
   }
 
   function highlightKeywords(root, goodList, badList) {
@@ -168,14 +193,33 @@
     };
   }
 
-  function simpleHash(str) {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      hash = ((hash << 5) - hash) + str.charCodeAt(i);
-      hash |= 0;
-    }
-    return Math.abs(hash).toString(36);
+  function matchKeywordsInText(text, goodList, badList, matchedGoodSet, matchedBadSet) {
+    if (!text) return;
+    const lower = text.toLowerCase();
+    (goodList || []).forEach((kw) => {
+      const w = String(kw).trim();
+      if (w && lower.includes(w.toLowerCase())) matchedGoodSet.add(w);
+    });
+    (badList || []).forEach((kw) => {
+      const w = String(kw).trim();
+      if (w && lower.includes(w.toLowerCase())) matchedBadSet.add(w);
+    });
   }
+
+  // ==================== 外层容器与卡片字段提取 ====================
+
+  const ACTION_WORDS = new Set([
+    '立即沟通', '立即Hi聊', 'Hi聊', '电话沟通', '偏好接电话',
+    '打招呼', '查看简历', '下载简历', '收藏', '已收藏',
+    '不感兴趣', '转发', '备注', '标记', '邀约', '发消息', '继续沟通',
+    '匹配', '定位当前页', '展开', '收起', '更多', '精选'
+  ]);
+
+  const STATUS_KEYWORDS = [
+    '已沟通', '未沟通', '沟通中', '已联系', '已查看', '已下载', '已邀约', '已邀请',
+    '待沟通', '来源于推荐', '来自推荐', '系统推荐', '人才推荐', '相似推荐',
+    '主动投递', '投递简历', '应聘', '推荐简历', '已投递', '已转发'
+  ];
 
   // 向上查找包裹单个 .info_content 的外层卡片容器（不依赖 Vue scoped hash）
   function findOuterCardContainer(infoContent) {
@@ -202,22 +246,8 @@
     return best;
   }
 
-  // 从卡片外围提取高价值字段：求职意向与期望薪资、技能/匹配标签、投递/沟通状态
   function extractOuterFields(outerCard, infoContent) {
     try {
-      const actionWords = new Set([
-        '立即沟通', '立即Hi聊', 'Hi聊', '电话沟通', '偏好接电话',
-        '打招呼', '查看简历', '下载简历', '收藏', '已收藏',
-        '不感兴趣', '转发', '备注', '标记', '邀约', '发消息', '继续沟通',
-        '匹配', '定位当前页', '展开', '收起', '更多', '精选'
-      ]);
-
-      const statusKeywords = [
-        '已沟通', '未沟通', '沟通中', '已联系', '已查看', '已下载', '已邀约', '已邀请',
-        '待沟通', '来源于推荐', '来自推荐', '系统推荐', '人才推荐', '相似推荐',
-        '主动投递', '投递简历', '应聘', '推荐简历', '已投递', '已转发'
-      ];
-
       const isExcludedEl = (el) => {
         if (!el || el.closest('.rino-card-badge')) return true;
         if (el.style && el.style.display === 'none') return true;
@@ -229,15 +259,11 @@
 
       // 1. 投递/沟通状态标记
       const statusSet = new Set();
-      const statusCandidates = outerCard.querySelectorAll(
-        '[class*="status"], [class*="source"], [class*="from"], [class*="chat"], [class*="contact"], [class*="comm"], [class*="deliver"], [class*="apply"], [class*="recommend"], [class*="tag"], [class*="label"], [class*="badge"], [class*="tip"], span, div'
-      );
-      statusCandidates.forEach((el) => {
-        if (isExcludedEl(el)) return;
-        if (el.children.length > 1) return;
-        const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+      outerCard.querySelectorAll('span, div').forEach((el) => {
+        if (isExcludedEl(el) || el.children.length > 1) return;
+        const txt = normalizeSpace(el.textContent);
         if (!txt || txt.length > 20) return;
-        if (statusKeywords.some(kw => txt.includes(kw))) {
+        if (STATUS_KEYWORDS.some(kw => txt.includes(kw))) {
           statusSet.add(txt);
         }
       });
@@ -245,21 +271,12 @@
 
       // 2. 求职意向与期望薪资
       const expectParts = [];
-      const expectSelectors = [
-        '[class*="expect"]',
-        '[class*="intent"]',
-        '[class*="salary"]',
-        '[class*="wish"]',
-        '[class*="hope"]',
-        '[class*="target"]'
-      ];
-      const expectQuery = expectSelectors.join(', ');
-      const expectEls = outerCard.querySelectorAll(expectQuery);
-      expectEls.forEach((el) => {
+      const expectQuery = '[class*="expect"], [class*="intent"], [class*="salary"], [class*="wish"], [class*="hope"], [class*="target"]';
+      outerCard.querySelectorAll(expectQuery).forEach((el) => {
         if (isExcludedEl(el) || el.closest('.userexperience')) return;
         if (el.querySelector(expectQuery)) return;
-        const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
-        if (txt && txt.length <= 80 && !actionWords.has(txt)) {
+        const txt = normalizeSpace(el.textContent);
+        if (txt && txt.length <= 80 && !ACTION_WORDS.has(txt)) {
           expectParts.push(txt);
         }
       });
@@ -268,9 +285,8 @@
         const salaryReg = /(\d+(\.\d+)?\s*[-~至]\s*\d+(\.\d+)?\s*(k|K|千|万|元\/月|\/月|万\/年|薪))|(期望[:：\s])|(求职意向)/;
         const fallbackNodes = outerCard.querySelectorAll('p, div, span, li');
         for (const el of fallbackNodes) {
-          if (isExcludedEl(el) || el.closest('.userexperience')) continue;
-          if (el.children.length > 4) continue;
-          const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+          if (isExcludedEl(el) || el.closest('.userexperience') || el.children.length > 4) continue;
+          const txt = normalizeSpace(el.textContent);
           if (!txt || txt.length < 3 || txt.length > 90) continue;
           if (salaryReg.test(txt)) {
             expectParts.push(txt);
@@ -292,51 +308,149 @@
         infoContent.querySelector('.label_selected')?.textContent?.trim()
       ].filter(Boolean));
 
-      const tagSelectors = [
-        '[class*="skill"]',
-        '[class*="match"]',
-        '[class*="keyword"]',
-        '[class*="tag"]',
-        '[class*="label"]',
-        '.el-tag'
-      ];
-      const tagEls = outerCard.querySelectorAll(tagSelectors.join(', '));
-      tagEls.forEach((el) => {
-        if (isExcludedEl(el)) return;
+      const tagQuery = '[class*="skill"], [class*="match"], [class*="keyword"], [class*="tag"], [class*="label"], .el-tag';
+      outerCard.querySelectorAll(tagQuery).forEach((el) => {
+        if (isExcludedEl(el) || el.children.length > 1) return;
         if (el.closest('.firstline') || el.closest('.detail') || el.closest('.userexperience')) return;
         if (el.classList.contains('behavior_label') || el.classList.contains('label_selected')) return;
         if (el.classList.contains('schooltype') || el.classList.contains('worktype')) return;
-        if (el.children.length > 1) return;
-        const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+        const txt = normalizeSpace(el.textContent);
         if (!txt || txt.length < 2 || txt.length > 22) return;
-        if (actionWords.has(txt) || knownMetaTexts.has(txt)) return;
-        if (statusSet.has(txt) || statusKeywords.some(kw => txt.includes(kw))) return;
+        if (ACTION_WORDS.has(txt) || knownMetaTexts.has(txt)) return;
+        if (statusSet.has(txt) || STATUS_KEYWORDS.some(kw => txt.includes(kw))) return;
         if (/^(匹配\s*\d+分|期望|求职意向)/.test(txt)) return;
         skillSet.add(txt);
       });
 
-      const skillTags = Array.from(skillSet).slice(0, 12);
-      return { expectation, skillTags, contactStatus };
+      return {
+        expectation,
+        skillTags: Array.from(skillSet).slice(0, 12),
+        contactStatus
+      };
     } catch (err) {
       console.warn('[51job-hr-helper] 提取卡片外围字段失败，已降级跳过:', err);
       return { expectation: '', skillTags: [], contactStatus: '' };
     }
   }
 
-  function matchKeywordsInText(text, goodList, badList, matchedGoodSet, matchedBadSet) {
-    if (!text) return;
-    const lower = text.toLowerCase();
-    (goodList || []).forEach((kw) => {
-      const w = String(kw).trim();
-      if (w && lower.includes(w.toLowerCase())) matchedGoodSet.add(w);
+  // 统一提取单张卡片的核心字段（供采集与定位共用，确保 uid 指纹绝对一致）
+  function extractCardCoreFields(card, fallbackIndex = -1) {
+    const nameEl = card.querySelector('.firstline .name') || card.querySelector('.name');
+    const rawName = normalizeSpace(nameEl?.getAttribute('title') || nameEl?.textContent || '');
+    const name = rawName || (fallbackIndex >= 0 ? `候选人#${fallbackIndex + 1}` : '');
+
+    const activeStatus = normalizeSpace(card.querySelector('.firstline .active, .active')?.textContent || '');
+    const jobStatus = normalizeSpace(card.querySelector('.behavior_label')?.textContent || '');
+    const isSelected = !!card.querySelector('.label_selected');
+    const hasAttachment = !!card.querySelector('img[title*="附件"]');
+
+    const metaDiv = card.querySelector('.detail > div[title]') || card.querySelector('.detail > div:last-child');
+    const metaTitle = normalizeSpace(metaDiv?.getAttribute('title') || '');
+    const metaSpans = Array.from(card.querySelectorAll('.detail p span'))
+      .map(s => s.textContent.trim())
+      .filter(Boolean);
+
+    const age = metaSpans[0] || '';
+    const experience = metaSpans[1] || '';
+    const degree = metaSpans[2] || '';
+    const address = normalizeSpace(card.querySelector('.detail .address')?.textContent || metaSpans[3] || '');
+    const metaSummary = metaTitle || metaSpans.join(' | ');
+
+    const workItems = Array.from(card.querySelectorAll('.userexperience li.work')).filter((li) => {
+      if (li.style.display === 'none') return false;
+      if (li.querySelector('.empty')) return false;
+      return true;
     });
-    (badList || []).forEach((kw) => {
-      const w = String(kw).trim();
-      if (w && lower.includes(w.toLowerCase())) matchedBadSet.add(w);
+
+    const works = workItems.map((li) => {
+      const time = normalizeSpace(li.querySelector('.time > span')?.textContent || '');
+      const companyEl = li.querySelector('.company_name');
+      const company = normalizeSpace(companyEl?.getAttribute('title') || companyEl?.textContent || '');
+      const jobEl = li.querySelector('.work_content > .job_name > .job_name') || li.querySelector('.work_content .job_name');
+      const job = normalizeSpace((jobEl?.getAttribute('title') || jobEl?.textContent || '').replace(/•/g, ''));
+      const workType = normalizeSpace(li.querySelector('.worktype')?.textContent || '');
+      return { time, company, job, workType };
     });
+
+    const eduItems = Array.from(card.querySelectorAll('.userexperience li.education'));
+    const educations = eduItems.map((li) => {
+      const time = normalizeSpace(li.querySelector('.time > span')?.textContent || '');
+      const schoolEl = li.querySelector('.school_name');
+      const school = normalizeSpace(schoolEl?.getAttribute('title') || schoolEl?.textContent || '');
+      const majorEl = li.querySelector('.major_name');
+      const major = normalizeSpace(majorEl?.getAttribute('title') || majorEl?.textContent || '');
+      const schoolTag = normalizeSpace(li.querySelector('.schooltype')?.textContent || '');
+      return { time, school, major, schoolTag };
+    });
+
+    const uid = computeCandidateUid
+      ? computeCandidateUid(name, metaSummary, works, educations)
+      : `${name}_${simpleHash([name, metaSummary, works.map(w => `${w.company}${w.job}${w.time}`).join('|'), educations.map(e => `${e.school}${e.major}`).join('|')].join('::'))}`;
+
+    return {
+      uid,
+      name,
+      activeStatus,
+      jobStatus,
+      isSelected,
+      hasAttachment,
+      age,
+      experience,
+      degree,
+      address,
+      metaSummary,
+      works,
+      educations
+    };
   }
 
-  function parseCandidateCard(card, index) {
+  // ==================== 滚动容器与扫描入池 ====================
+
+  function getConfigSignature() {
+    return simpleHash(JSON.stringify({
+      g: (currentConfig.goodKeywords || []).map(k => String(k).trim()),
+      b: (currentConfig.badKeywords || []).map(k => String(k).trim())
+    }));
+  }
+
+  function getCardQuickSignature(card) {
+    const n = card.querySelector('.name')?.textContent?.trim() || '';
+    const m = card.querySelector('.detail > div:last-child')?.textContent?.trim() || '';
+    const w = card.querySelector('.company_name')?.textContent?.trim() || '';
+    return `${n}|${m}|${w}`;
+  }
+
+  function findScrollContainer(startEl) {
+    let el = startEl || document.querySelector('.info_content');
+    while (el && el !== document.body && el !== document.documentElement) {
+      const overflowY = window.getComputedStyle(el).overflowY;
+      if ((overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') && el.scrollHeight > el.clientHeight + 20) {
+        return el;
+      }
+      el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  function getCardScrollMeta(card, index, scrollContainer) {
+    try {
+      const container = scrollContainer || findScrollContainer(card);
+      const cardRect = card.getBoundingClientRect();
+      const isDocScroll = container === document.scrollingElement || container === document.documentElement || container === document.body;
+      const absTop = isDocScroll
+        ? cardRect.top + window.scrollY
+        : cardRect.top - container.getBoundingClientRect().top + container.scrollTop;
+      return {
+        scrollTop: Math.max(0, Math.round(absTop - 160)),
+        scrollHeight: container.scrollHeight,
+        index
+      };
+    } catch (_) {
+      return { scrollTop: 0, scrollHeight: 0, index };
+    }
+  }
+
+  function parseCandidateCard(card, index, scrollContainer) {
     clearHighlights(card);
     const { matchedGood: domGood, matchedBad: domBad } = highlightKeywords(
       card,
@@ -359,67 +473,22 @@
     const matchedGood = Array.from(matchedGoodSet);
     const matchedBad = Array.from(matchedBadSet);
 
-    const nameEl = card.querySelector('.firstline .name') || card.querySelector('.name');
-    const name = nameEl?.getAttribute('title')?.trim() || nameEl?.textContent?.trim() || `候选人#${index + 1}`;
-    const activeStatus = card.querySelector('.firstline .active, .active')?.textContent?.trim() || '';
-    const jobStatus = card.querySelector('.behavior_label')?.textContent?.trim() || '';
-    const isSelected = !!card.querySelector('.label_selected');
-    const hasAttachment = !!card.querySelector('img[title*="附件"]');
-
-    const metaDiv = card.querySelector('.detail > div[title]') || card.querySelector('.detail > div:last-child');
-    const metaTitle = metaDiv?.getAttribute('title')?.trim() || '';
-    const metaSpans = Array.from(card.querySelectorAll('.detail p span'))
-      .map(s => s.textContent.trim())
-      .filter(Boolean);
-
-    const age = metaSpans[0] || '';
-    const experience = metaSpans[1] || '';
-    const degree = metaSpans[2] || '';
-    const address = card.querySelector('.detail .address')?.textContent?.trim() || metaSpans[3] || '';
-    const metaSummary = metaTitle || metaSpans.join(' | ');
-
-    const workItems = Array.from(card.querySelectorAll('.userexperience li.work')).filter((li) => {
-      if (li.style.display === 'none') return false;
-      if (li.querySelector('.empty')) return false;
-      return true;
-    });
-
-    const works = workItems.map((li) => {
-      const time = li.querySelector('.time > span')?.textContent?.trim().replace(/\s+/g, ' ') || '';
-      const companyEl = li.querySelector('.company_name');
-      const company = companyEl?.getAttribute('title')?.trim() || companyEl?.textContent?.trim() || '';
-      const jobEl = li.querySelector('.work_content > .job_name > .job_name') || li.querySelector('.work_content .job_name');
-      const job = jobEl?.getAttribute('title')?.trim() || jobEl?.textContent?.replace(/•/g, '').trim() || '';
-      const workType = li.querySelector('.worktype')?.textContent?.trim() || '';
-      return { time, company, job, workType };
-    });
-
-    const eduItems = Array.from(card.querySelectorAll('.userexperience li.education'));
-    const educations = eduItems.map((li) => {
-      const time = li.querySelector('.time > span')?.textContent?.trim() || '';
-      const schoolEl = li.querySelector('.school_name');
-      const school = schoolEl?.getAttribute('title')?.trim() || schoolEl?.textContent?.trim() || '';
-      const majorEl = li.querySelector('.major_name');
-      const major = majorEl?.getAttribute('title')?.trim() || majorEl?.textContent?.trim() || '';
-      const schoolTag = li.querySelector('.schooltype')?.textContent?.trim() || '';
-      return { time, school, major, schoolTag };
-    });
-
-    const rawSignature = [
-      name,
-      metaSummary,
-      works.map(w => `${w.company}${w.job}${w.time}`).join('|'),
-      educations.map(e => `${e.school}${e.major}`).join('|')
-    ].join('::');
-    const uid = `${name}_${simpleHash(rawSignature)}`;
+    const core = extractCardCoreFields(card, index);
     card.removeAttribute('data-rino-id');
-    card.setAttribute('data-rino-uid', uid);
+    card.setAttribute('data-rino-uid', core.uid);
+    card.setAttribute('data-rino-scan-sig', getConfigSignature());
+    card.setAttribute('data-rino-card-sig', getCardQuickSignature(card));
+    const scrollMeta = getCardScrollMeta(card, index, scrollContainer);
 
-    let score = 60 + matchedGood.length * 10 - matchedBad.length * 25;
-    if (isSelected) score += 5;
-    if (jobStatus.includes('急切')) score += 5;
-    if (educations.some(e => e.schoolTag.includes('985') || e.schoolTag.includes('211') || e.schoolTag.includes('双一流'))) score += 8;
-    score = Math.max(0, Math.min(100, score));
+    const score = calculateCandidateScore
+      ? calculateCandidateScore({
+          matchedGood,
+          matchedBad,
+          isSelected: core.isSelected,
+          jobStatus: core.jobStatus,
+          educations: core.educations
+        })
+      : Math.max(0, Math.min(100, 60 + matchedGood.length * 10 - matchedBad.length * 25));
 
     const firstline = card.querySelector('.firstline');
     if (firstline) {
@@ -432,37 +501,39 @@
     }
 
     return {
-      uid,
-      name,
-      activeStatus,
-      jobStatus,
-      isSelected,
-      hasAttachment,
-      age,
-      experience,
-      degree,
-      address,
-      metaSummary,
+      ...core,
       expectation,
       skillTags,
       contactStatus,
-      works,
-      educations,
       matchedGood,
       matchedBad,
       score,
+      scrollMeta,
       collectedAt: Date.now()
     };
   }
 
-  function scanAllCards() {
+  function scanAllCards(forceRescan = false) {
     isScanning = true;
     try {
       const cards = Array.from(document.querySelectorAll('.info_content'));
+      if (cards.length === 0) return [];
+      const scrollContainer = findScrollContainer(cards[0]);
+      const cfgSig = getConfigSignature();
       const results = [];
+
       cards.forEach((card, idx) => {
         try {
-          const parsed = parseCandidateCard(card, idx);
+          if (!forceRescan) {
+            const sameCfg = card.getAttribute('data-rino-scan-sig') === cfgSig;
+            const sameCard = card.getAttribute('data-rino-card-sig') === getCardQuickSignature(card);
+            const hasUid = !!card.getAttribute('data-rino-uid');
+            const hasBadge = !!card.querySelector('.rino-card-badge');
+            if (sameCfg && sameCard && hasUid && hasBadge) {
+              return;
+            }
+          }
+          const parsed = parseCandidateCard(card, idx, scrollContainer);
           if (parsed) results.push(parsed);
         } catch (err) {
           console.warn(`[51job-hr-helper] 解析第 ${idx + 1} 张卡片失败:`, err);
@@ -474,58 +545,80 @@
     }
   }
 
-  // 极轻量级当前页指纹计算（用于检测翻页是否完成）
   function getCurrentPageSignature() {
     const cards = Array.from(document.querySelectorAll('.info_content'));
     if (cards.length === 0) return '';
-    return cards.map(c => {
-      const n = c.querySelector('.name')?.textContent?.trim() || '';
-      const m = c.querySelector('.detail > div:last-child')?.textContent?.trim() || '';
-      const w = c.querySelector('.company_name')?.textContent?.trim() || '';
-      return `${n}|${m}|${w}`;
-    }).join(';;');
+    return cards.map(getCardQuickSignature).join(';;');
   }
 
-  // 直接将新抓到的数据合并写入 storage（SidePanel 会自动响应 storage 变化）
-  function saveBatchToPool(newList, callback) {
-    if (!Array.isArray(newList) || newList.length === 0) {
-      if (callback) callback({ pageCount: 0, addedCount: 0, totalCount: 0 });
-      return;
-    }
-    chrome.storage.local.get(['candidatePool'], (res) => {
-      if (chrome.runtime.lastError) {
-        if (callback) callback({ error: chrome.runtime.lastError.message });
+  function saveBatchToPool(newList) {
+    return new Promise((resolve) => {
+      if (!Array.isArray(newList) || newList.length === 0) {
+        resolve({ pageCount: 0, addedCount: 0, totalCount: 0 });
         return;
       }
-      const pool = Array.isArray(res.candidatePool) ? res.candidatePool : [];
-      const beforeCount = pool.length;
-      const map = new Map(pool.map(item => [item.uid, item]));
-      newList.forEach(item => map.set(item.uid, item));
-      const updatedPool = Array.from(map.values());
-      const addedCount = updatedPool.length - beforeCount;
-
-      chrome.storage.local.set({
-        candidatePool: updatedPool,
-        lastBatchMeta: {
-          pageCount: newList.length,
-          addedCount,
-          timestamp: Date.now()
+      chrome.storage.local.get(['candidatePool'], (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ error: chrome.runtime.lastError.message });
+          return;
         }
-      }, () => {
-        const storageErr = chrome.runtime.lastError?.message;
-        if (callback) {
-          callback({
+        const pool = Array.isArray(res.candidatePool) ? res.candidatePool : [];
+        const beforeCount = pool.length;
+        const map = new Map(pool.map(item => [item.uid, item]));
+        newList.forEach(item => map.set(item.uid, item));
+        const updatedPool = Array.from(map.values());
+        const addedCount = updatedPool.length - beforeCount;
+
+        chrome.storage.local.set({
+          candidatePool: updatedPool,
+          lastBatchMeta: {
+            pageCount: newList.length,
+            addedCount,
+            timestamp: Date.now()
+          }
+        }, () => {
+          resolve({
             pageCount: newList.length,
             addedCount,
             totalCount: updatedPool.length,
-            error: storageErr
+            error: chrome.runtime.lastError?.message || ''
           });
-        }
+        });
       });
     });
   }
 
-  // 定时巡检翻页变化（每 1.2 秒检查一次，无变化直接跳过，零性能负担，100% 捕获异步翻页）
+  async function scanPageAndSave(config) {
+    try {
+      if (config) {
+        currentConfig = { ...currentConfig, ...config };
+      }
+      const cardsCount = document.querySelectorAll('.info_content').length;
+      if (cardsCount === 0) {
+        return {
+          success: true,
+          count: 0,
+          addedCount: 0,
+          isTop: window === window.top,
+          url: location.href
+        };
+      }
+      lastPageSignature = getCurrentPageSignature();
+      const list = scanAllCards(true);
+      const meta = await saveBatchToPool(list);
+      return {
+        success: !meta.error,
+        count: list.length,
+        addedCount: meta.addedCount ?? 0,
+        totalCount: meta.totalCount ?? list.length,
+        error: meta.error || ''
+      };
+    } catch (err) {
+      return { success: false, count: 0, error: err?.message || String(err) };
+    }
+  }
+
+  // 定时巡检翻页/滚动加载变化（每 1.2 秒极轻量核对）
   const pollTimer = setInterval(() => {
     if (!chrome.runtime?.id) {
       clearInterval(pollTimer);
@@ -535,90 +628,172 @@
     const newSig = getCurrentPageSignature();
     if (!newSig || newSig === lastPageSignature) return;
 
-    // 确认页面已经加载出真实数据（排除骨架屏/加载中状态）
     const firstCardName = document.querySelector('.info_content .name')?.textContent?.trim();
     if (!firstCardName) return;
 
     lastPageSignature = newSig;
-    const list = scanAllCards();
+    const list = scanAllCards(false);
     if (list.length > 0) {
       saveBatchToPool(list);
     }
   }, 1200);
 
-  // 监听来自 SidePanel 的指令（兼容主页面与 iframe）
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // ==================== 虚拟列表寻址、定位与模拟点击 ====================
+
+  function findCardElement(candidateInfo) {
+    const uid = candidateInfo?.uid || '';
+    if (uid) {
+      const direct = document.querySelector(`[data-rino-uid="${CSS.escape(uid)}"]`);
+      if (direct) return { card: direct, matchedBy: 'uid-attr' };
+    }
+
+    const cards = Array.from(document.querySelectorAll('.info_content'));
+    if (cards.length === 0 || !candidateInfo?.name) return null;
+
+    const targetName = normalizeSpace(candidateInfo.name);
+    const targetMeta = normalizeSpace(candidateInfo.metaSummary || '');
+    const targetCompany = normalizeSpace(candidateInfo.firstCompany || '');
+    const targetSchool = normalizeSpace(candidateInfo.firstSchool || '');
+
+    const nameMatchedCards = [];
+    for (const card of cards) {
+      const core = extractCardCoreFields(card);
+      if (!core.name) continue;
+
+      if (uid && core.uid && core.uid === uid) {
+        card.setAttribute('data-rino-uid', uid);
+        return { card, matchedBy: 'uid-recomputed' };
+      }
+
+      const nameMatched = core.name === targetName || core.name.includes(targetName) || targetName.includes(core.name);
+      if (!nameMatched) continue;
+      nameMatchedCards.push(card);
+
+      const firstCompany = core.works[0]?.company || '';
+      const firstSchool = core.educations[0]?.school || '';
+      const metaHit = targetMeta && core.metaSummary && (
+        core.metaSummary === targetMeta ||
+        core.metaSummary.includes(targetMeta) ||
+        targetMeta.includes(core.metaSummary)
+      );
+      const companyHit = targetCompany && firstCompany && firstCompany === targetCompany;
+      const schoolHit = targetSchool && firstSchool && firstSchool === targetSchool;
+
+      if (metaHit || companyHit || schoolHit) {
+        if (uid) card.setAttribute('data-rino-uid', uid);
+        return { card, matchedBy: 'name-feature' };
+      }
+    }
+
+    if (nameMatchedCards.length === 1) {
+      if (uid) nameMatchedCards[0].setAttribute('data-rino-uid', uid);
+      return { card: nameMatchedCards[0], matchedBy: 'unique-name' };
+    }
+    return null;
+  }
+
+  function scrollContainerTo(container, top) {
+    const isDoc = container === document.scrollingElement || container === document.documentElement || container === document.body;
+    if (isDoc) {
+      window.scrollTo({ top, behavior: 'auto' });
+    } else {
+      container.scrollTop = top;
+    }
+  }
+
+  async function seekCardWithVirtualScroll(candidateInfo) {
+    let found = findCardElement(candidateInfo);
+    if (found) return found;
+
+    const savedTop = candidateInfo?.scrollMeta?.scrollTop;
+    if (typeof savedTop !== 'number') return null;
+
+    const anyCard = document.querySelector('.info_content');
+    if (!anyCard) return null;
+    const container = findScrollContainer(anyCard);
+    if (!container) return null;
+
+    const offsets = [savedTop, Math.max(0, savedTop - 360), savedTop + 360];
+    for (const top of offsets) {
+      scrollContainerTo(container, top);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await new Promise(r => setTimeout(r, 200));
+        found = findCardElement(candidateInfo);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function highlightCardAndAction(card) {
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.add('rino-flash-highlight');
+    setTimeout(() => card.classList.remove('rino-flash-highlight'), 2400);
+
+    const outerCard = findOuterCardContainer(card);
+    const chatBtn = outerCard?.querySelector('.userbutton .option-menu, .userbutton button');
+    if (chatBtn) {
+      chatBtn.classList.add('rino-chat-highlight');
+      setTimeout(() => chatBtn.classList.remove('rino-chat-highlight'), 3000);
+    }
+  }
+
+  async function locateAndActOnCard(msg) {
+    const candidateInfo = msg.candidate || { uid: msg.uid };
+    const totalCardsOnPage = document.querySelectorAll('.info_content').length;
+    if (totalCardsOnPage === 0) {
+      return { success: false, opened: false, totalCardsOnPage: 0, isTop: window === window.top };
+    }
+
+    const found = await seekCardWithVirtualScroll(candidateInfo);
+    if (!found || !found.card) {
+      return { success: false, opened: false, totalCardsOnPage, isTop: window === window.top };
+    }
+
+    highlightCardAndAction(found.card);
+
+    let opened = false;
+    if (msg.openResume) {
+      await new Promise(r => setTimeout(r, 220));
+      const nameEl = found.card.querySelector('.firstline .name') || found.card.querySelector('.name');
+      if (nameEl) {
+        nameEl.click();
+        opened = true;
+      }
+    }
+    return {
+      success: true,
+      opened,
+      matchedBy: found.matchedBy,
+      totalCardsOnPage
+    };
+  }
+
+  // 直连入口：供 sidepanel 通过 scripting.executeScript 直接调用，彻底避免多 frame sendMessage 端口关闭问题
+  window.__RINO_SCAN_PAGE__ = scanPageAndSave;
+  window.__RINO_LOCATE_CARD__ = locateAndActOnCard;
+
+  // 兼容保留 runtime.onMessage 监听
+  const onRuntimeMessage = (msg, sender, sendResponse) => {
     if (!msg || !msg.type) return false;
+    const hasCards = document.querySelectorAll('.info_content').length > 0;
+    if (!hasCards && window !== window.top) return false;
 
     if (msg.type === 'SCAN_PAGE') {
-      try {
-        if (msg.config) {
-          currentConfig = { ...currentConfig, ...msg.config };
-        }
-        const cardsCount = document.querySelectorAll('.info_content').length;
-
-        // 子 frame 无候选人卡片时不抢占 sendResponse，让包含卡片的 frame 响应
-        if (cardsCount === 0 && window !== window.top) {
-          return false;
-        }
-
-        if (cardsCount === 0) {
-          const iframeCount = document.querySelectorAll('iframe').length;
-          const replyEmpty = () => {
-            sendResponse({
-              success: true,
-              count: 0,
-              addedCount: 0,
-              iframeCount,
-              url: location.href
-            });
-          };
-          if (iframeCount > 0) {
-            setTimeout(replyEmpty, 350);
-          } else {
-            replyEmpty();
-          }
-          return true;
-        }
-
-        lastPageSignature = getCurrentPageSignature();
-        const list = scanAllCards();
-        saveBatchToPool(list, (meta) => {
-          sendResponse({
-            success: !meta?.error,
-            count: list.length,
-            addedCount: meta?.addedCount ?? 0,
-            totalCount: meta?.totalCount ?? list.length,
-            error: meta?.error || ''
-          });
-        });
-        return true;
-      } catch (err) {
-        sendResponse({ success: false, count: 0, error: err?.message || String(err) });
-        return true;
-      }
-    }
-
-    if (msg.type === 'SCROLL_TO_CARD') {
-      const target = document.querySelector(`[data-rino-uid="${CSS.escape(msg.uid)}"]`);
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        target.classList.add('rino-flash-highlight');
-        setTimeout(() => target.classList.remove('rino-flash-highlight'), 2200);
-        sendResponse({ success: true });
-        return true;
-      }
-      if (window !== window.top) {
-        return false;
-      }
-      if (document.querySelectorAll('iframe').length > 0) {
-        setTimeout(() => sendResponse({ success: false }), 250);
-        return true;
-      }
-      sendResponse({ success: false });
+      scanPageAndSave(msg.config).then(sendResponse);
       return true;
     }
-
+    if (msg.type === 'SCROLL_TO_CARD' || msg.type === 'LOCATE_OR_OPEN_CARD') {
+      locateAndActOnCard(msg).then(sendResponse);
+      return true;
+    }
     return false;
-  });
+  };
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+
+  window.__RINO_CLEANUP__ = () => {
+    clearInterval(pollTimer);
+    try { chrome.storage.onChanged.removeListener(onStorageChanged); } catch (_) {}
+    try { chrome.runtime.onMessage.removeListener(onRuntimeMessage); } catch (_) {}
+  };
 })();

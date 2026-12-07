@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>前程无忧 HR 筛人助手 v1.0.0</title>
+  <title>前程无忧 HR 筛人助手 v1.1.0</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -311,6 +311,13 @@
       gap: 4px;
       min-width: 0;
     }
+    .card-name-link {
+      cursor: pointer;
+      color: #1d4ed8;
+    }
+    .card-name-link:hover {
+      text-decoration: underline;
+    }
     .card-actions {
       display: flex;
       align-items: center;
@@ -427,7 +434,7 @@
         <ul class="guide-list">
           <li><b>评分规则</b>：基础 60 分；命中加分词 <b>+10/个</b>、排除词 <b>-25/个</b>；985/211/双一流 <b>+8</b>、求职急切 <b>+5</b>、精选人才 <b>+5</b>（满分 100）。</li>
           <li><b>多岗位切换</b>：切换岗位预设会自动重算池内全部候选人分数并重新高亮当前页。</li>
-          <li><b>打标与定位</b>：卡片右侧可标 <b>⭐ 重点意向</b> / <b>✕ 忽略</b>；点<b>「定位」</b>可快速滚动到原网页对应卡片。</li>
+          <li><b>打标、定位与看简历</b>：卡片右侧可标 <b>⭐ 重点意向</b> / <b>✕ 忽略</b>；点<b>「定位」</b>可自动滚回该人位置并高亮「立即Hi聊」；点<b>候选人姓名</b>或<b>「看简历」</b>可直接模拟点击打开简历详情。</li>
           <li><b>导出 CSV</b>：支持导出「当前全部筛选结果」或「仅 ⭐ 重点意向」，自带 UTF-8 BOM，Excel / WPS / 飞书多维表格直接打开无乱码。</li>
         </ul>
       </div>
@@ -491,6 +498,7 @@
     </div>
   </div>
 
+  <script src="common.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

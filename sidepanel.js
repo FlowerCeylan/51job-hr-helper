@@ -1,30 +1,20 @@
+const {
+  DEFAULT_PRESETS,
+  parseKeywords,
+  clampScore,
+  escapeHtml,
+  calculateCandidateScore,
+  getLocalDateString
+} = globalThis.RinoCommon;
+
 let candidatePool = [];
 let jdPresets = [];
 let activePresetId = '';
 let candidateMarks = {}; // { [uid]: 'star' | 'ignore' }
 let lastScanDiagnostic = null; // { message, tone, tabId, canReloadTab }
+let minScoreSaveTimer = null;
 
-const DEFAULT_PRESETS = [
-  {
-    id: 'preset_process',
-    name: '工艺工程师',
-    goodKeywords: ['高分子', '材料', '发泡', '化工', '工艺', '211', '985'],
-    badKeywords: ['外包', '销售', '保险']
-  },
-  {
-    id: 'preset_rd',
-    name: '研发工程师',
-    goodKeywords: ['研发', '配方', '高分子', '硕士', '博士', '专利', '实验', '211', '985'],
-    badKeywords: ['外包', '销售', '保险', '客服']
-  },
-  {
-    id: 'preset_qa',
-    name: '质量管理',
-    goodKeywords: ['质量', '品质', 'QA', 'QC', 'IATF16949', 'ISO9001', '体系', '8D', 'SPC'],
-    badKeywords: ['外包', '销售', '保险']
-  }
-];
-
+// DOM 引用
 const guideBox = document.getElementById('guideBox');
 const btnScan = document.getElementById('btnScan');
 const presetSelect = document.getElementById('presetSelect');
@@ -52,22 +42,6 @@ function setBatchTip(text, tone = '') {
   batchTip.className = 'batch-tip' + (tone ? ` tip-${tone}` : '');
 }
 
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function parseKeywords(str) {
-  return String(str || '')
-    .split(/[,，]/)
-    .map(s => s.trim())
-    .filter(Boolean);
-}
-
 function getActivePreset() {
   return jdPresets.find(p => p.id === activePresetId) || jdPresets[0];
 }
@@ -88,25 +62,8 @@ function applyPresetToInputs(preset) {
   badInput.value = (preset.badKeywords || []).join(', ');
 }
 
-function clampScore(val) {
-  const n = Number(val);
-  if (Number.isNaN(n)) return 0;
-  return Math.max(0, Math.min(100, Math.round(n)));
-}
+// ==================== 页面标签查找与统一脚本执行 ====================
 
-function sendTabMessage(tabId, payload) {
-  return new Promise((resolve) => {
-    chrome.tabs.sendMessage(tabId, payload, (response) => {
-      if (chrome.runtime.lastError) {
-        resolve({ ok: false, error: chrome.runtime.lastError.message });
-      } else {
-        resolve({ ok: true, response });
-      }
-    });
-  });
-}
-
-// 获取目标 51job 标签页（优先当前窗口激活页，其次查找已打开的 51job 标签页）
 async function getTarget51JobTab() {
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (activeTab && (!activeTab.url || activeTab.url.includes('51job.com'))) {
@@ -123,82 +80,93 @@ async function getTarget51JobTab() {
   return { tab: activeTab || null, switchedHint: false };
 }
 
-async function probeTabDom(tabId) {
-  if (!chrome.scripting) return null;
+async function execInTabFrames(tabId, func, args = [], preferAllFrames = true) {
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: () => ({
-        url: location.href,
-        isTop: window === window.top,
-        cardCount: document.querySelectorAll('.info_content').length,
-        iframeCount: document.querySelectorAll('iframe').length,
-        hasLegacyRinoId: !!document.querySelector('[data-rino-id]'),
-        hasRinoUid: !!document.querySelector('[data-rino-uid]'),
-        activeRuntime: window.__RINO_HR_HELPER_ACTIVE__ || ''
-      })
+      target: { tabId, allFrames: preferAllFrames },
+      func,
+      args
     });
-    return Array.isArray(results) ? results.map(r => r.result).filter(Boolean) : null;
-  } catch (_) {
+    return {
+      ok: true,
+      useAllFrames: preferAllFrames,
+      results: Array.isArray(results) ? results.map(r => r?.result).filter(Boolean) : []
+    };
+  } catch (errAll) {
+    if (!preferAllFrames) {
+      return { ok: false, error: errAll?.message || '脚本执行受限', useAllFrames: false, results: [] };
+    }
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId, allFrames: false },
-        func: () => ({
-          url: location.href,
-          isTop: true,
-          cardCount: document.querySelectorAll('.info_content').length,
-          iframeCount: document.querySelectorAll('iframe').length,
-          hasLegacyRinoId: !!document.querySelector('[data-rino-id]'),
-          hasRinoUid: !!document.querySelector('[data-rino-uid]'),
-          activeRuntime: window.__RINO_HR_HELPER_ACTIVE__ || ''
-        })
+        func,
+        args
       });
-      return Array.isArray(results) ? results.map(r => r.result).filter(Boolean) : null;
-    } catch (err) {
-      return { error: err?.message || String(err) };
+      return {
+        ok: true,
+        useAllFrames: false,
+        results: Array.isArray(results) ? results.map(r => r?.result).filter(Boolean) : []
+      };
+    } catch (errTop) {
+      return { ok: false, error: errTop?.message || errAll?.message || '脚本执行受限', useAllFrames: false, results: [] };
     }
   }
 }
 
-// 发送消息给页面脚本；若通信失败（如扩展重载后旧页面失联），自动注入 content.js 并重试
-async function sendMessageWithAutoInject(tabId, payload) {
-  const firstTry = await sendTabMessage(tabId, payload);
-  if (firstTry.ok) return firstTry;
+async function probeTabDom(tabId) {
+  if (!chrome.scripting) return null;
+  const exec = await execInTabFrames(tabId, () => ({
+    url: location.href,
+    isTop: window === window.top,
+    cardCount: document.querySelectorAll('.info_content').length,
+    iframeCount: document.querySelectorAll('iframe').length,
+    hasLegacyRinoId: !!document.querySelector('[data-rino-id]'),
+    hasRinoUid: !!document.querySelector('[data-rino-uid]'),
+    activeRuntime: window.__RINO_HR_HELPER_ACTIVE__ || ''
+  }));
+  return exec.ok ? exec.results : { error: exec.error };
+}
 
+// 统一页面调用器：自动检测并注入 common.js + content.js，彻底规避多 frame sendMessage 端口提前关闭
+async function invokePageAction(tabId, fnName, arg) {
   if (!chrome.scripting) {
-    return firstTry;
+    return { ok: false, error: '当前浏览器环境不支持 scripting API', results: [] };
   }
 
-  let injectError = '';
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      files: ['content.js']
-    });
-  } catch (errAll) {
+  const runner = (targetFn, payload) => {
+    if (typeof window[targetFn] !== 'function') {
+      return {
+        needInject: true,
+        totalCardsOnPage: document.querySelectorAll('.info_content').length
+      };
+    }
+    return window[targetFn](payload);
+  };
+
+  let exec = await execInTabFrames(tabId, runner, [fnName, arg], true);
+  if (!exec.ok) return exec;
+
+  if (exec.results.some(r => r.needInject)) {
     try {
       await chrome.scripting.executeScript({
-        target: { tabId, allFrames: false },
-        files: ['content.js']
+        target: { tabId, allFrames: exec.useAllFrames },
+        files: ['common.js', 'content.js']
       });
-    } catch (errTop) {
-      injectError = errTop?.message || errAll?.message || '';
+      await new Promise(r => setTimeout(r, 100));
+      exec = await execInTabFrames(tabId, runner, [fnName, arg], exec.useAllFrames);
+    } catch (err) {
+      return { ok: false, error: err?.message || '自动注入脚本失败', results: [] };
     }
   }
-
-  if (injectError) {
-    return { ok: false, error: injectError || firstTry.error };
-  }
-
-  await new Promise(r => setTimeout(r, 150));
-  return await sendTabMessage(tabId, payload);
+  return exec;
 }
 
-// 切换岗位或修改关键词后，同步重算人才池中已采集候选人的匹配分
+// ==================== 配置、预设与评分同步 ====================
+
 function recalculatePoolScores(goodKeywords, badKeywords) {
   if (candidatePool.length === 0) return;
-  const cleanGood = goodKeywords.map(k => k.trim()).filter(Boolean);
-  const cleanBad = badKeywords.map(k => k.trim()).filter(Boolean);
+  const cleanGood = parseKeywords(goodKeywords);
+  const cleanBad = parseKeywords(badKeywords);
 
   candidatePool = candidatePool.map((c) => {
     const searchable = [
@@ -214,18 +182,13 @@ function recalculatePoolScores(goodKeywords, badKeywords) {
 
     const matchedGood = cleanGood.filter(w => searchable.includes(w.toLowerCase()));
     const matchedBad = cleanBad.filter(w => searchable.includes(w.toLowerCase()));
-
-    let score = 60 + matchedGood.length * 10 - matchedBad.length * 25;
-    if (c.isSelected) score += 5;
-    if ((c.jobStatus || '').includes('急切')) score += 5;
-    if ((c.educations || []).some(e =>
-      (e.schoolTag || '').includes('985') ||
-      (e.schoolTag || '').includes('211') ||
-      (e.schoolTag || '').includes('双一流')
-    )) {
-      score += 8;
-    }
-    score = Math.max(0, Math.min(100, score));
+    const score = calculateCandidateScore({
+      matchedGood,
+      matchedBad,
+      isSelected: c.isSelected,
+      jobStatus: c.jobStatus,
+      educations: c.educations
+    });
 
     return { ...c, matchedGood, matchedBad, score };
   });
@@ -233,7 +196,28 @@ function recalculatePoolScores(goodKeywords, badKeywords) {
   chrome.storage.local.set({ candidatePool });
 }
 
-// 初始化加载配置、多岗位预设、说明书折叠状态、人工标记与人才池
+function syncConfigToStorage() {
+  const goodKeywords = parseKeywords(goodInput.value);
+  const badKeywords = parseKeywords(badInput.value);
+  const autoCollect = autoCollectToggle.checked;
+
+  const active = getActivePreset();
+  if (active) {
+    active.goodKeywords = goodKeywords;
+    active.badKeywords = badKeywords;
+  }
+
+  chrome.storage.local.set({
+    jdPresets,
+    activePresetId,
+    goodKeywords,
+    badKeywords,
+    autoCollect
+  });
+  return { goodKeywords, badKeywords, autoCollect };
+}
+
+// 初始化加载本地数据
 chrome.storage.local.get(
   ['jdPresets', 'activePresetId', 'goodKeywords', 'badKeywords', 'autoCollect', 'minScore', 'candidatePool', 'candidateMarks', 'guideOpen'],
   (res) => {
@@ -278,7 +262,6 @@ chrome.storage.local.get(
   }
 );
 
-// 监听 storage 变化，自动同步刷新侧边栏
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   if (changes.candidatePool) {
@@ -300,28 +283,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
-function syncConfigToStorage() {
-  const goodKeywords = parseKeywords(goodInput.value);
-  const badKeywords = parseKeywords(badInput.value);
-  const autoCollect = autoCollectToggle.checked;
+// ==================== 页面采集与刷新 ====================
 
-  const active = getActivePreset();
-  if (active) {
-    active.goodKeywords = goodKeywords;
-    active.badKeywords = badKeywords;
-  }
-
-  chrome.storage.local.set({
-    jdPresets,
-    activePresetId,
-    goodKeywords,
-    badKeywords,
-    autoCollect
-  });
-  return { goodKeywords, badKeywords, autoCollect };
-}
-
-// 主动触发当前页扫描（支持失联自动重注入与完整状态诊断）
 async function triggerScan(isManual = true) {
   const config = syncConfigToStorage();
   if (isManual) {
@@ -347,17 +310,17 @@ async function triggerScan(isManual = true) {
       return;
     }
 
-    const result = await sendMessageWithAutoInject(tab.id, { type: 'SCAN_PAGE', config });
-    if (!result.ok) {
+    const exec = await invokePageAction(tab.id, '__RINO_SCAN_PAGE__', config);
+    if (!exec.ok) {
       const probe = await probeTabDom(tab.id);
-      let detailMsg = `无法连接页面脚本（${result.error || '通信失败'}），请刷新前程无忧网页后重试`;
+      let detailMsg = `无法连接页面脚本（${exec.error || '通信失败'}），请刷新前程无忧网页后重试`;
       if (Array.isArray(probe)) {
         const legacyHit = probe.some(p => p.hasLegacyRinoId);
         const totalCards = probe.reduce((sum, p) => sum + (p.cardCount || 0), 0);
         if (legacyHit) {
           detailMsg = `检测到旧版残留标记（页面共 ${totalCards} 张卡片），请点击下方按钮刷新 51job 网页后再采集`;
         } else if (totalCards > 0) {
-          detailMsg = `页面检测到 ${totalCards} 张卡片但脚本通信受阻，请刷新 51job 网页后重试`;
+          detailMsg = `页面检测到 ${totalCards} 张卡片但脚本执行受阻，请刷新 51job 网页后重试`;
         }
       }
       lastScanDiagnostic = { message: detailMsg, tone: 'error', tabId: tab.id, canReloadTab: true };
@@ -366,35 +329,20 @@ async function triggerScan(isManual = true) {
       return;
     }
 
-    const resp = result.response;
-    if (!resp) {
-      const msg = '页面未返回采集结果，请点击下方按钮刷新前程无忧网页后重试';
-      lastScanDiagnostic = { message: msg, tone: 'error', tabId: tab.id, canReloadTab: true };
-      setBatchTip(msg, 'error');
-      if (candidatePool.length === 0) renderList();
-      return;
-    }
-    if (resp.error) {
-      const msg = `采集异常：${resp.error}`;
+    const hitFrame = exec.results.find(r => r && r.count > 0);
+    const errFrame = exec.results.find(r => r && r.error);
+
+    if (errFrame && !hitFrame) {
+      const msg = `采集异常：${errFrame.error}`;
       lastScanDiagnostic = { message: msg, tone: 'error', tabId: tab.id, canReloadTab: true };
       setBatchTip(msg, 'error');
       if (candidatePool.length === 0) renderList();
       return;
     }
 
-    if (resp.count === 0) {
-      const probe = await probeTabDom(tab.id);
-      let msg = '本页未检测到候选人卡片（请确认位于“人才搜索”列表页且列表已加载）';
-      let canReload = false;
-      if (Array.isArray(probe)) {
-        const totalCards = probe.reduce((sum, p) => sum + (p.cardCount || 0), 0);
-        const hasLegacy = probe.some(p => p.hasLegacyRinoId);
-        if (totalCards > 0) {
-          msg = `在子页面检测到 ${totalCards} 张卡片但未同步成功${hasLegacy ? '（含旧版残留标记）' : ''}，请点击下方按钮刷新 51job 网页后重试`;
-          canReload = true;
-        }
-      }
-      lastScanDiagnostic = { message: msg, tone: 'warn', tabId: tab.id, canReloadTab: canReload };
+    if (!hitFrame) {
+      const msg = '本页未检测到候选人卡片（请确认位于“人才搜索”列表页且列表已加载）';
+      lastScanDiagnostic = { message: msg, tone: 'warn', tabId: tab.id, canReloadTab: false };
       setBatchTip(msg, 'warn');
       if (candidatePool.length === 0) renderList();
       return;
@@ -402,7 +350,6 @@ async function triggerScan(isManual = true) {
 
     lastScanDiagnostic = null;
 
-    // 主动同步读取一次 storage，确保即使未触发 onChanged 也能立刻展示最新池子
     chrome.storage.local.get(['candidatePool'], (res) => {
       if (Array.isArray(res.candidatePool)) {
         candidatePool = res.candidatePool;
@@ -410,11 +357,11 @@ async function triggerScan(isManual = true) {
       }
     });
 
-    const added = resp.addedCount || 0;
+    const added = hitFrame.addedCount || 0;
     setBatchTip(
       added > 0
-        ? `✨ 采集完成：新增 +${added} 人（本页 ${resp.count} 人）`
-        : `采集完成：本页 ${resp.count} 人均已在池中（已刷新打分）`,
+        ? `✨ 采集完成：新增 +${added} 人（本页 ${hitFrame.count} 人）`
+        : `采集完成：本页 ${hitFrame.count} 人均已在池中（已刷新打分）`,
       'success'
     );
   } finally {
@@ -428,17 +375,30 @@ async function triggerScan(isManual = true) {
 async function reloadTabAndRescan(tabId) {
   if (!tabId) return;
   setBatchTip('正在刷新 51job 网页，请稍候...');
-  await chrome.tabs.reload(tabId);
+
+  const cleanup = () => {
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    clearTimeout(timeoutId);
+  };
   const onUpdated = (updatedId, info) => {
     if (updatedId === tabId && info.status === 'complete') {
-      chrome.tabs.onUpdated.removeListener(onUpdated);
+      cleanup();
       setTimeout(() => triggerScan(true), 1200);
     }
   };
+  const timeoutId = setTimeout(cleanup, 15000);
   chrome.tabs.onUpdated.addListener(onUpdated);
+
+  try {
+    await chrome.tabs.reload(tabId);
+  } catch (_) {
+    cleanup();
+    setBatchTip('刷新标签页失败，请手动按 F5 刷新网页', 'error');
+  }
 }
 
-// 切换岗位方案
+// ==================== 岗位方案与筛选管理 ====================
+
 function handlePresetChange() {
   activePresetId = presetSelect.value;
   const preset = getActivePreset();
@@ -503,12 +463,20 @@ function handleKeywordsChange() {
   triggerScan(false);
 }
 
-function handleMinScoreUpdate(rawValue) {
+function handleMinScoreUpdate(rawValue, immediateSave = false) {
   const score = clampScore(rawValue);
   minScoreRange.value = String(score);
   minScoreInput.value = String(score);
-  chrome.storage.local.set({ minScore: score });
   renderList();
+
+  clearTimeout(minScoreSaveTimer);
+  if (immediateSave) {
+    chrome.storage.local.set({ minScore: score });
+  } else {
+    minScoreSaveTimer = setTimeout(() => {
+      chrome.storage.local.set({ minScore: score });
+    }, 200);
+  }
 }
 
 function resetFilters() {
@@ -517,7 +485,7 @@ function resetFilters() {
   filterNoBad.checked = false;
   filterHideIgnored.checked = false;
   filterStarOnly.checked = false;
-  handleMinScoreUpdate(0);
+  handleMinScoreUpdate(0, true);
 }
 
 function toggleCandidateMark(uid, markType) {
@@ -530,13 +498,13 @@ function toggleCandidateMark(uid, markType) {
   renderList();
 }
 
-// 清空累加池
 function clearPool() {
   if (candidatePool.length === 0) return;
   if (!confirm(`确定要清空当前已累计的 ${candidatePool.length} 位候选人及人工标记吗？`)) return;
 
   candidatePool = [];
   candidateMarks = {};
+  lastScanDiagnostic = null;
   chrome.storage.local.set({ candidatePool: [], candidateMarks: {}, lastBatchMeta: null });
   setBatchTip('池子已清空');
   renderList();
@@ -580,6 +548,8 @@ function getFilteredCandidates() {
   return list;
 }
 
+// ==================== 列表渲染（事件委托） ====================
+
 function renderList() {
   const visible = getFilteredCandidates();
   const starredCount = candidatePool.filter(c => candidateMarks[c.uid] === 'star').length;
@@ -599,15 +569,13 @@ function renderList() {
           </div>
         </div>
       `;
-      const resetBtn = document.getElementById('btnResetFilters');
-      if (resetBtn) resetBtn.addEventListener('click', resetFilters);
     } else {
       const diag = lastScanDiagnostic;
       const diagHtml = diag
         ? `<div style="margin-top:6px;color:${diag.tone === 'error' ? '#b91c1c' : '#b45309'};font-weight:600;">诊断：${escapeHtml(diag.message)}</div>`
         : '';
       const reloadBtnHtml = diag?.canReloadTab && diag?.tabId
-        ? `<div class="empty-actions"><button id="btnReloadTabRescan" class="btn-primary btn-xs">刷新 51job 网页并采集</button></div>`
+        ? `<div class="empty-actions"><button id="btnReloadTabRescan" class="btn-primary btn-xs" data-tab-id="${diag.tabId}">刷新 51job 网页并采集</button></div>`
         : '';
       listContainer.innerHTML = `
         <div class="empty-state">
@@ -617,10 +585,6 @@ function renderList() {
           ${reloadBtnHtml}
         </div>
       `;
-      const reloadBtn = document.getElementById('btnReloadTabRescan');
-      if (reloadBtn && diag?.tabId) {
-        reloadBtn.addEventListener('click', () => reloadTabAndRescan(diag.tabId));
-      }
     }
     return;
   }
@@ -653,7 +617,7 @@ function renderList() {
       <div class="card ${cardStateClass}">
         <div class="card-top">
           <div class="card-name">
-            <span>${escapeHtml(c.name)}</span>
+            <span class="card-name-link" data-uid="${encodedUid}" title="点击定位并打开简历详情">${escapeHtml(c.name)}</span>
             <span class="tag tag-score ${scoreClass}">${c.score}分</span>
             ${c.jobStatus ? `<span class="tag tag-urgent">${escapeHtml(c.jobStatus)}</span>` : ''}
             ${c.contactStatus ? `<span class="tag tag-status">${escapeHtml(c.contactStatus)}</span>` : ''}
@@ -661,7 +625,8 @@ function renderList() {
           <div class="card-actions">
             <button class="mark-btn ${mark === 'star' ? 'active-star' : ''}" data-action="star" data-uid="${encodedUid}" title="标记为重点意向">⭐</button>
             <button class="mark-btn ${mark === 'ignore' ? 'active-ignore' : ''}" data-action="ignore" data-uid="${encodedUid}" title="标记为忽略">✕</button>
-            <button class="btn-outline btn-xs locate-btn" data-uid="${encodedUid}">定位</button>
+            <button class="btn-outline btn-xs locate-btn" data-uid="${encodedUid}" title="滚回该候选人位置并高亮">定位</button>
+            <button class="btn-primary btn-xs open-resume-btn" data-uid="${encodedUid}" title="定位并模拟点击打开简历详情">看简历</button>
           </div>
         </div>
         <div class="meta-line">${escapeHtml(c.metaSummary)} ${c.activeStatus ? `· 🟢 ${escapeHtml(c.activeStatus)}` : ''}</div>
@@ -674,28 +639,144 @@ function renderList() {
       </div>
     `;
   }).join('');
-
-  listContainer.querySelectorAll('.mark-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const uid = decodeURIComponent(btn.getAttribute('data-uid'));
-      const action = btn.getAttribute('data-action');
-      toggleCandidateMark(uid, action);
-    });
-  });
-
-  listContainer.querySelectorAll('.locate-btn').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const uid = decodeURIComponent(btn.getAttribute('data-uid'));
-      const { tab } = await getTarget51JobTab();
-      if (tab) {
-        const res = await sendMessageWithAutoInject(tab.id, { type: 'SCROLL_TO_CARD', uid });
-        if (!res.ok || !res.response || !res.response.success) {
-          setBatchTip('该候选人不在当前展示页', 'warn');
-        }
-      }
-    });
-  });
 }
+
+// 单一事件委托处理列表内所有点击，避免每次渲染重复绑定大量监听器
+listContainer.addEventListener('click', (e) => {
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+
+  const resetBtn = target.closest('#btnResetFilters');
+  if (resetBtn) {
+    resetFilters();
+    return;
+  }
+
+  const reloadBtn = target.closest('#btnReloadTabRescan');
+  if (reloadBtn) {
+    const tabId = Number(reloadBtn.getAttribute('data-tab-id'));
+    if (tabId) reloadTabAndRescan(tabId);
+    return;
+  }
+
+  const markBtn = target.closest('.mark-btn');
+  if (markBtn) {
+    const uid = decodeURIComponent(markBtn.getAttribute('data-uid') || '');
+    const action = markBtn.getAttribute('data-action');
+    if (uid && action) toggleCandidateMark(uid, action);
+    return;
+  }
+
+  const locateBtn = target.closest('.locate-btn');
+  if (locateBtn) {
+    const uid = decodeURIComponent(locateBtn.getAttribute('data-uid') || '');
+    if (uid) locateCandidateInPage(uid, false);
+    return;
+  }
+
+  const openEl = target.closest('.open-resume-btn, .card-name-link');
+  if (openEl) {
+    const uid = decodeURIComponent(openEl.getAttribute('data-uid') || '');
+    if (uid) locateCandidateInPage(uid, true);
+  }
+});
+
+// ==================== 定位与打开简历详情 ====================
+
+async function executeLocateInTab(tabId, payload) {
+  const exec = await invokePageAction(tabId, '__RINO_LOCATE_CARD__', payload);
+  if (!exec.ok) return { ok: false, error: exec.error };
+
+  const matched = exec.results.find(r => r && r.success);
+  if (matched) return { ok: true, response: matched };
+
+  const totalCardsOnPage = exec.results.reduce((sum, r) => sum + (r.totalCardsOnPage || 0), 0);
+  const firstErr = exec.results.find(r => r?.error)?.error || '';
+  return {
+    ok: true,
+    response: {
+      success: false,
+      opened: false,
+      totalCardsOnPage,
+      error: firstErr
+    }
+  };
+}
+
+async function locateCandidateInPage(uid, openResume) {
+  const candidate = candidatePool.find(c => c.uid === uid);
+  if (!candidate) return;
+
+  const { tab } = await getTarget51JobTab();
+  if (!tab) {
+    setBatchTip('未检测到前程无忧标签页', 'warn');
+    return;
+  }
+
+  setBatchTip(`⏳ 正在定位「${candidate.name}」...`);
+
+  const payload = {
+    type: 'LOCATE_OR_OPEN_CARD',
+    uid,
+    openResume: !!openResume,
+    candidate: {
+      uid: candidate.uid,
+      name: candidate.name,
+      metaSummary: candidate.metaSummary || '',
+      firstCompany: (candidate.works || [])[0]?.company || '',
+      firstSchool: (candidate.educations || [])[0]?.school || '',
+      scrollMeta: candidate.scrollMeta || null
+    }
+  };
+
+  let res = await executeLocateInTab(tab.id, payload);
+
+  // 若当前激活的 51job 标签页正好是简历详情页（0 张搜索卡片），尝试切换回同浏览器的其他 51job 搜索页标签
+  if (res.ok && res.response && !res.response.success && res.response.totalCardsOnPage === 0) {
+    const allJobTabs = await chrome.tabs.query({ url: '*://*.51job.com/*' });
+    for (const otherTab of allJobTabs) {
+      if (otherTab.id === tab.id) continue;
+      const otherRes = await executeLocateInTab(otherTab.id, payload);
+      if (otherRes.ok && otherRes.response && otherRes.response.success) {
+        res = otherRes;
+        await chrome.tabs.update(otherTab.id, { active: true });
+        break;
+      }
+    }
+  }
+
+  if (!res.ok) {
+    const probe = await probeTabDom(tab.id);
+    const totalCards = Array.isArray(probe) ? probe.reduce((s, p) => s + (p.cardCount || 0), 0) : '?';
+    setBatchTip(`⚠️ 定位通信失败（${res.error || '未知错误'}，页面卡片=${totalCards}），请刷新 51job 网页后重试`, 'error');
+    return;
+  }
+
+  if (!res.response?.success) {
+    const count = res.response?.totalCardsOnPage ?? 0;
+    const errText = res.response?.error ? `，异常：${res.response.error}` : '';
+    setBatchTip(
+      count === 0
+        ? `⚠️ 当前标签页未检测到搜索卡片（0 张），请切回「人才搜索」列表页后再试${errText}`
+        : `⚠️ 当前页共有 ${count} 张卡片，但未匹配到「${candidate.name}」（请点一次「采集本页」同步最新列表）${errText}`,
+      'warn'
+    );
+    return;
+  }
+
+  if (openResume) {
+    setBatchTip(
+      res.response.opened
+        ? `✅ 已定位「${candidate.name}」并打开简历详情`
+        : `✅ 已定位「${candidate.name}」，但未找到姓名点击入口`,
+      res.response.opened ? 'success' : 'warn'
+    );
+  } else {
+    setBatchTip(`✅ 已定位「${candidate.name}」并高亮聊天按钮`, 'success');
+  }
+}
+
+// ==================== CSV 导出 ====================
 
 function exportToCSV() {
   const scope = exportScope.value;
@@ -766,16 +847,17 @@ function exportToCSV() {
 
   const presetName = (getActivePreset()?.name || '默认岗位').replace(/[\\/:*?"<>|]/g, '_');
   const scopeLabel = scope === 'starred' ? '重点意向' : '筛选名单';
-  const dateStr = new Date().toISOString().slice(0, 10);
+  const dateStr = getLocalDateString();
 
   const a = document.createElement('a');
   a.href = url;
   a.download = `前程无忧_${presetName}_${scopeLabel}_${targetList.length}人_${dateStr}.csv`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// 事件绑定
+// ==================== 全局事件绑定 ====================
+
 guideBox.addEventListener('toggle', () => {
   chrome.storage.local.set({ guideOpen: guideBox.open });
 });
@@ -796,5 +878,6 @@ autoCollectToggle.addEventListener('change', syncConfigToStorage);
   el => el.addEventListener('change', renderList)
 );
 
-minScoreRange.addEventListener('input', (e) => handleMinScoreUpdate(e.target.value));
-minScoreInput.addEventListener('change', (e) => handleMinScoreUpdate(e.target.value));
+minScoreRange.addEventListener('input', (e) => handleMinScoreUpdate(e.target.value, false));
+minScoreRange.addEventListener('change', (e) => handleMinScoreUpdate(e.target.value, true));
+minScoreInput.addEventListener('change', (e) => handleMinScoreUpdate(e.target.value, true));

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "前程无忧 HR 筛人助手",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "自动提取前程无忧人才搜索卡片信息、关键词高亮、智能打分与一键导出 CSV",
   "permissions": [
     "sidePanel",
@@ -24,7 +24,7 @@
   "content_scripts": [
     {
       "matches": ["*://*.51job.com/*"],
-      "js": ["content.js"],
+      "js": ["common.js", "content.js"],
       "all_frames": true,
       "run_at": "document_idle"
     }
