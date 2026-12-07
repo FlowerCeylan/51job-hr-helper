@@ -171,13 +171,178 @@ function simpleHash(str) {
   return Math.abs(hash).toString(36);
 }
 
+// 向上查找包裹单个 .info_content 的外层卡片容器（不依赖 Vue scoped hash）
+function findOuterCardContainer(infoContent) {
+  let current = infoContent;
+  let best = infoContent;
+  for (let depth = 0; depth < 4; depth++) {
+    const parent = current.parentElement;
+    if (!parent || parent === document.body || parent === document.documentElement) break;
+    const tag = parent.tagName;
+    if (tag === 'MAIN' || tag === 'SECTION' || tag === 'UL' || tag === 'OL') break;
+    const cls = typeof parent.className === 'string' ? parent.className.toLowerCase() : '';
+    if (/(^|[\s_-])(list|table|pagination|page)([\s_-]|$)/.test(cls) && !/(item|card|row)/.test(cls)) {
+      break;
+    }
+    if (parent.querySelectorAll('.info_content').length > 1) break;
+    best = parent;
+    current = parent;
+    if (tag === 'LI') break;
+  }
+  return best;
+}
+
+// 从卡片外围提取高价值字段：求职意向与期望薪资、技能/匹配标签、投递/沟通状态
+function extractOuterFields(outerCard, infoContent) {
+  const actionWords = new Set([
+    '立即沟通', '打招呼', '查看简历', '下载简历', '收藏', '已收藏',
+    '不感兴趣', '转发', '备注', '标记', '邀约', '发消息', '继续沟通',
+    '匹配', '定位当前页', '展开', '收起', '更多', '精选'
+  ]);
+
+  const statusKeywords = [
+    '已沟通', '未沟通', '沟通中', '已联系', '已查看', '已下载', '已邀约', '已邀请',
+    '待沟通', '来源于推荐', '来自推荐', '系统推荐', '人才推荐', '相似推荐',
+    '主动投递', '投递简历', '应聘', '推荐简历', '已投递', '已转发'
+  ];
+
+  const isExcludedEl = (el) => {
+    if (!el || el.closest('.rino-card-badge')) return true;
+    const tag = el.tagName;
+    if (tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'INPUT' || tag === 'SELECT') return true;
+    if (el.closest('button')) return true;
+    return false;
+  };
+
+  // 1. 投递/沟通状态标记
+  const statusSet = new Set();
+  const statusCandidates = outerCard.querySelectorAll(
+    '[class*="status"], [class*="source"], [class*="from"], [class*="chat"], [class*="contact"], [class*="comm"], [class*="deliver"], [class*="apply"], [class*="recommend"], [class*="tag"], [class*="label"], [class*="badge"], [class*="tip"], span, div'
+  );
+  statusCandidates.forEach((el) => {
+    if (isExcludedEl(el)) return;
+    if (el.children.length > 1) return;
+    const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+    if (!txt || txt.length > 20) return;
+    if (statusKeywords.some(kw => txt.includes(kw))) {
+      statusSet.add(txt);
+    }
+  });
+  const contactStatus = Array.from(statusSet).slice(0, 4).join(' / ');
+
+  // 2. 求职意向与期望薪资
+  const expectParts = [];
+  const expectSelectors = [
+    '[class*="expect"]',
+    '[class*="intent"]',
+    '[class*="salary"]',
+    '[class*="wish"]',
+    '[class*="hope"]',
+    '[class*="target"]'
+  ];
+  const expectEls = outerCard.querySelectorAll(expectSelectors.join(', '));
+  expectEls.forEach((el) => {
+    if (isExcludedEl(el) || el.closest('.userexperience')) return;
+    // 若子元素已被同一个选择器命中，跳过外层以避免重复拼接
+    if (el.querySelector(expectSelectors.join(', '))) return;
+    const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+    if (txt && txt.length <= 80 && !actionWords.has(txt)) {
+      expectParts.push(txt);
+    }
+  });
+
+  // 兜底：扫描外层轻量文本行中含“期望/求职意向/薪资”或常见薪资格式的节点
+  if (expectParts.length === 0) {
+    const salaryReg = /(\d+(\.\d+)?\s*[-~至]\s*\d+(\.\d+)?\s*(k|K|千|万|元\/月|\/月|万\/年|薪))|(期望[:：\s])|(求职意向)/;
+    const fallbackNodes = outerCard.querySelectorAll('p, div, span, li');
+    for (const el of fallbackNodes) {
+      if (isExcludedEl(el) || el.closest('.userexperience')) continue;
+      if (el.children.length > 4) continue;
+      const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+      if (!txt || txt.length < 3 || txt.length > 90) continue;
+      if (salaryReg.test(txt)) {
+        expectParts.push(txt);
+        if (expectParts.length >= 2) break;
+      }
+    }
+  }
+  const expectation = Array.from(new Set(expectParts))
+    .join(' · ')
+    .replace(/^(求职意向|期望职位|期望)[:：\s]*/g, '')
+    .trim();
+
+  // 3. 技能标签 / 信息匹配标签
+  const skillSet = new Set();
+  const knownMetaTexts = new Set([
+    infoContent.querySelector('.name')?.textContent?.trim(),
+    infoContent.querySelector('.active')?.textContent?.trim(),
+    infoContent.querySelector('.behavior_label')?.textContent?.trim(),
+    infoContent.querySelector('.label_selected')?.textContent?.trim()
+  ].filter(Boolean));
+
+  const tagSelectors = [
+    '[class*="skill"]',
+    '[class*="match"]',
+    '[class*="keyword"]',
+    '[class*="tag"]',
+    '[class*="label"]',
+    '.el-tag'
+  ];
+  const tagEls = outerCard.querySelectorAll(tagSelectors.join(', '));
+  tagEls.forEach((el) => {
+    if (isExcludedEl(el)) return;
+    if (el.closest('.firstline') || el.closest('.detail') || el.closest('.userexperience')) return;
+    if (el.classList.contains('behavior_label') || el.classList.contains('label_selected')) return;
+    if (el.classList.contains('schooltype') || el.classList.contains('worktype')) return;
+    if (el.children.length > 1) return;
+    const txt = el.textContent?.trim().replace(/\s+/g, ' ') || '';
+    if (!txt || txt.length < 2 || txt.length > 22) return;
+    if (actionWords.has(txt) || knownMetaTexts.has(txt)) return;
+    if (statusSet.has(txt) || statusKeywords.some(kw => txt.includes(kw))) return;
+    if (/^(匹配\s*\d+分|期望|求职意向)/.test(txt)) return;
+    skillSet.add(txt);
+  });
+
+  const skillTags = Array.from(skillSet).slice(0, 12);
+
+  return { expectation, skillTags, contactStatus };
+}
+
+function matchKeywordsInText(text, goodList, badList, matchedGoodSet, matchedBadSet) {
+  if (!text) return;
+  const lower = text.toLowerCase();
+  goodList.forEach((kw) => {
+    const w = kw.trim();
+    if (w && lower.includes(w.toLowerCase())) matchedGoodSet.add(w);
+  });
+  badList.forEach((kw) => {
+    const w = kw.trim();
+    if (w && lower.includes(w.toLowerCase())) matchedBadSet.add(w);
+  });
+}
+
 function parseCandidateCard(card, index) {
   clearHighlights(card);
-  const { matchedGood, matchedBad } = highlightKeywords(
+  const { matchedGood: domGood, matchedBad: domBad } = highlightKeywords(
     card,
     currentConfig.goodKeywords,
     currentConfig.badKeywords
   );
+
+  const outerCard = findOuterCardContainer(card);
+  const { expectation, skillTags, contactStatus } = extractOuterFields(outerCard, card);
+
+  const matchedGoodSet = new Set(domGood);
+  const matchedBadSet = new Set(domBad);
+  matchKeywordsInText(
+    `${expectation} ${skillTags.join(' ')}`,
+    currentConfig.goodKeywords,
+    currentConfig.badKeywords,
+    matchedGoodSet,
+    matchedBadSet
+  );
+  const matchedGood = Array.from(matchedGoodSet);
+  const matchedBad = Array.from(matchedBadSet);
 
   const nameEl = card.querySelector('.firstline .name') || card.querySelector('.name');
   const name = nameEl?.getAttribute('title')?.trim() || nameEl?.textContent?.trim() || `候选人#${index + 1}`;
@@ -262,6 +427,9 @@ function parseCandidateCard(card, index) {
     degree,
     address,
     metaSummary,
+    expectation,
+    skillTags,
+    contactStatus,
     works,
     educations,
     matchedGood,
