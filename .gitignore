@@ -1,3 +1,71 @@
+# ================= 1. 敏感配置与密钥（最高优先级） =================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+secrets.*
+credentials.*
+config.local.*
+
+# ================= 2. 操作系统与编辑器垃圾文件 =================
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*.lnk
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# VS Code / JetBrains / Vim
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# ================= 3. 依赖包与构建产物 =================
+node_modules/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+dist/
+build/
+out/
+target/
+.cache/
+
+# ================= 4. 日志、数据库与临时文件 =================
+*.log
+logs/
+*.tmp
+*.temp
+*.bak
+*.sqlite
+*.sqlite3
+*.db
+
+# ================= 5. 大体积媒体与归档包（防止仓库膨胀） =================
+*.zip
+*.tar.gz
+*.rar
+*.7z
+*.exe
+*.dll
+*.so
+*.dylib
+
 # 忽略内部开发文档
 AGENT.md
 CHANGELOG.md
