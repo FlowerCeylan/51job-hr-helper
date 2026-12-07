@@ -1,0 +1,5 @@
+# 忽略内部开发文档
+AGENT.md
+CHANGELOG.md
+REQUIREMENTS.md
+docs/dev/
