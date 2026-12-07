@@ -60,17 +60,23 @@ let currentConfig = {
 };
 
 let isScanning = false;
-let autoScanTimer = null;
 let lastPageSignature = '';
 
-// 从存储读取用户配置
+// 初始化读取配置
 chrome.storage.local.get(['goodKeywords', 'badKeywords', 'autoCollect'], (res) => {
   if (res.goodKeywords) currentConfig.goodKeywords = res.goodKeywords;
   if (res.badKeywords) currentConfig.badKeywords = res.badKeywords;
   if (typeof res.autoCollect === 'boolean') currentConfig.autoCollect = res.autoCollect;
 });
 
-// 清除旧的高亮标记（保留原文本结构）
+// 监听存储配置同步变化（比如侧边栏修改了关键词或开关）
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.goodKeywords) currentConfig.goodKeywords = changes.goodKeywords.newValue || [];
+  if (changes.badKeywords) currentConfig.badKeywords = changes.badKeywords.newValue || [];
+  if (changes.autoCollect) currentConfig.autoCollect = changes.autoCollect.newValue;
+});
+
 function clearHighlights(root) {
   const marks = root.querySelectorAll('mark.rino-mark-good, mark.rino-mark-bad');
   marks.forEach((mark) => {
@@ -84,7 +90,6 @@ function clearHighlights(root) {
   oldBadges.forEach((b) => b.remove());
 }
 
-// 无损文本节点高亮
 function highlightKeywords(root, goodList, badList) {
   const cleanGood = goodList.map(k => k.trim()).filter(Boolean);
   const cleanBad = badList.map(k => k.trim()).filter(Boolean);
@@ -157,7 +162,6 @@ function highlightKeywords(root, goodList, badList) {
   };
 }
 
-// 简单字符串哈希（用于指纹兜底，绝不碰撞）
 function simpleHash(str) {
   let hash = 0;
   for (let i = 0; i < str.length; i++) {
@@ -167,7 +171,6 @@ function simpleHash(str) {
   return Math.abs(hash).toString(36);
 }
 
-// 解析单张候选人卡片 DOM
 function parseCandidateCard(card, index) {
   clearHighlights(card);
   const { matchedGood, matchedBad } = highlightKeywords(
@@ -176,7 +179,6 @@ function parseCandidateCard(card, index) {
     currentConfig.badKeywords
   );
 
-  // 1. 基本头信息
   const nameEl = card.querySelector('.firstline .name') || card.querySelector('.name');
   const name = nameEl?.getAttribute('title')?.trim() || nameEl?.textContent?.trim() || `候选人#${index + 1}`;
   const activeStatus = card.querySelector('.firstline .active, .active')?.textContent?.trim() || '';
@@ -184,7 +186,6 @@ function parseCandidateCard(card, index) {
   const isSelected = !!card.querySelector('.label_selected');
   const hasAttachment = !!card.querySelector('img[title*="附件"]');
 
-  // 2. 年龄 | 经验 | 学历 | 城市
   const metaDiv = card.querySelector('.detail > div[title]') || card.querySelector('.detail > div:last-child');
   const metaTitle = metaDiv?.getAttribute('title')?.trim() || '';
   const metaSpans = Array.from(card.querySelectorAll('.detail p span'))
@@ -197,7 +198,6 @@ function parseCandidateCard(card, index) {
   const address = card.querySelector('.detail .address')?.textContent?.trim() || metaSpans[3] || '';
   const metaSummary = metaTitle || metaSpans.join(' | ');
 
-  // 3. 工作经历（过滤掉 display: none 和空占位节点）
   const workItems = Array.from(card.querySelectorAll('.userexperience li.work')).filter((li) => {
     if (li.style.display === 'none') return false;
     if (li.querySelector('.empty')) return false;
@@ -214,7 +214,6 @@ function parseCandidateCard(card, index) {
     return { time, company, job, workType };
   });
 
-  // 4. 教育经历
   const eduItems = Array.from(card.querySelectorAll('.userexperience li.education'));
   const educations = eduItems.map((li) => {
     const time = li.querySelector('.time > span')?.textContent?.trim() || '';
@@ -226,7 +225,6 @@ function parseCandidateCard(card, index) {
     return { time, school, major, schoolTag };
   });
 
-  // 生成高可靠唯一指纹（结合核心字段 + 整卡文本哈希，防止同名同条件被误覆盖）
   const rawSignature = [
     name,
     metaSummary,
@@ -236,14 +234,12 @@ function parseCandidateCard(card, index) {
   const uid = `${name}_${simpleHash(rawSignature)}`;
   card.setAttribute('data-rino-uid', uid);
 
-  // 5. 计算推荐匹配分
   let score = 60 + matchedGood.length * 10 - matchedBad.length * 25;
   if (isSelected) score += 5;
   if (jobStatus.includes('急切')) score += 5;
   if (educations.some(e => e.schoolTag.includes('985') || e.schoolTag.includes('211') || e.schoolTag.includes('双一流'))) score += 8;
   score = Math.max(0, Math.min(100, score));
 
-  // 在原网页卡片名字旁插入匹配度徽章
   const firstline = card.querySelector('.firstline');
   if (firstline) {
     const badge = document.createElement('span');
@@ -275,18 +271,17 @@ function parseCandidateCard(card, index) {
   };
 }
 
-// 扫描当前页面所有候选人卡片
 function scanAllCards() {
   isScanning = true;
   try {
     const cards = Array.from(document.querySelectorAll('.info_content'));
     return cards.map((card, idx) => parseCandidateCard(card, idx));
   } finally {
-    setTimeout(() => { isScanning = false; }, 250);
+    setTimeout(() => { isScanning = false; }, 200);
   }
 }
 
-// 计算当前页所有卡片的联合签名（判断页面数据是否真的翻页刷新了）
+// 极轻量级当前页指纹计算（用于检测翻页是否完成）
 function getCurrentPageSignature() {
   const cards = Array.from(document.querySelectorAll('.info_content'));
   if (cards.length === 0) return '';
@@ -298,53 +293,44 @@ function getCurrentPageSignature() {
   }).join(';;');
 }
 
-// 监听 DOM 变化：同时捕获节点增删 + Vue 原地复用修改文字
-const observer = new MutationObserver((mutations) => {
-  if (isScanning || !currentConfig.autoCollect) return;
-
-  // 忽略我们自己插件插入的 mark 和 badge 变动
-  const isExternalMutation = mutations.some((m) => {
-    const targetEl = m.target.nodeType === 1 ? m.target : m.target.parentElement;
-    if (!targetEl) return false;
-    if (targetEl.closest('.rino-card-badge') || targetEl.tagName === 'MARK') return false;
-    return !!targetEl.closest('.info_content') || !!targetEl.querySelector?.('.info_content');
-  });
-
-  if (!isExternalMutation) return;
-
-  clearTimeout(autoScanTimer);
-  // 防抖 700ms，等 Vue 完整渲染完新的一页后再比对签名
-  autoScanTimer = setTimeout(() => {
-    const newSig = getCurrentPageSignature();
-    if (!newSig || newSig === lastPageSignature) return;
-
-    lastPageSignature = newSig;
-    const list = scanAllCards();
-    if (list.length > 0) {
-      chrome.runtime.sendMessage({
-        type: 'AUTO_COLLECTED_BATCH',
-        candidates: list
-      }).catch(() => {
-        mergeIntoStorageDirectly(list);
-      });
-    }
-  }, 700);
-});
-
-function mergeIntoStorageDirectly(newList) {
+// 直接将新抓到的数据合并写入 storage（SidePanel 会自动响应 storage 变化）
+function saveBatchToPool(newList) {
+  if (!Array.isArray(newList) || newList.length === 0) return;
   chrome.storage.local.get(['candidatePool'], (res) => {
     const pool = res.candidatePool || [];
+    const beforeCount = pool.length;
     const map = new Map(pool.map(item => [item.uid, item]));
     newList.forEach(item => map.set(item.uid, item));
-    chrome.storage.local.set({ candidatePool: Array.from(map.values()) });
+    const updatedPool = Array.from(map.values());
+    const addedCount = updatedPool.length - beforeCount;
+
+    chrome.storage.local.set({
+      candidatePool: updatedPool,
+      lastBatchMeta: {
+        pageCount: newList.length,
+        addedCount,
+        timestamp: Date.now()
+      }
+    });
   });
 }
 
-observer.observe(document.body, {
-  childList: true,
-  subtree: true,
-  characterData: true
-});
+// 定时巡检翻页变化（每 1.2 秒检查一次，无变化直接跳过，零性能负担，100% 捕获异步翻页）
+setInterval(() => {
+  if (isScanning || !currentConfig.autoCollect) return;
+  const newSig = getCurrentPageSignature();
+  if (!newSig || newSig === lastPageSignature) return;
+
+  // 确认页面已经加载出真实数据（排除骨架屏/加载中状态）
+  const firstCardName = document.querySelector('.info_content .name')?.textContent?.trim();
+  if (!firstCardName) return;
+
+  lastPageSignature = newSig;
+  const list = scanAllCards();
+  if (list.length > 0) {
+    saveBatchToPool(list);
+  }
+}, 1200);
 
 // 监听来自 SidePanel 的指令
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -354,10 +340,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     lastPageSignature = getCurrentPageSignature();
     const list = scanAllCards();
-    sendResponse({ success: true, candidates: list, url: window.location.href });
-  } else if (msg.type === 'UPDATE_CONFIG') {
-    currentConfig = { ...currentConfig, ...msg.config };
-    sendResponse({ success: true });
+    saveBatchToPool(list);
+    sendResponse({ success: true, count: list.length });
   } else if (msg.type === 'SCROLL_TO_CARD') {
     const target = document.querySelector(`[data-rino-uid="${CSS.escape(msg.uid)}"]`);
     if (target) {

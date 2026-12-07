@@ -24,7 +24,22 @@ chrome.storage.local.get(['goodKeywords', 'badKeywords', 'autoCollect', 'candida
   triggerScan();
 });
 
-function getConfigFromUI() {
+// 核心：监听 storage 变化，只要 content.js 在后台存入新数据，侧边栏立刻自动同步刷新
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.candidatePool) {
+    candidatePool = changes.candidatePool.newValue || [];
+    renderList();
+  }
+  if (changes.lastBatchMeta && changes.lastBatchMeta.newValue) {
+    const { pageCount, addedCount } = changes.lastBatchMeta.newValue;
+    batchTip.textContent = addedCount > 0
+      ? `✨ 自动新增 +${addedCount} 人（本页 ${pageCount} 人）`
+      : `已去重（本页 ${pageCount} 人均在池中）`;
+  }
+});
+
+function syncConfigToStorage() {
   const goodKeywords = goodInput.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
   const badKeywords = badInput.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
   const autoCollect = autoCollectToggle.checked;
@@ -32,31 +47,9 @@ function getConfigFromUI() {
   return { goodKeywords, badKeywords, autoCollect };
 }
 
-// 合并新抓取的候选人并自动去重
-function mergeCandidates(newBatch) {
-  if (!Array.isArray(newBatch) || newBatch.length === 0) return;
-
-  const beforeCount = candidatePool.length;
-  const poolMap = new Map(candidatePool.map(item => [item.uid, item]));
-
-  newBatch.forEach(item => {
-    poolMap.set(item.uid, item);
-  });
-
-  candidatePool = Array.from(poolMap.values());
-  const addedCount = candidatePool.length - beforeCount;
-
-  chrome.storage.local.set({ candidatePool });
-  batchTip.textContent = addedCount > 0
-    ? `✨ 新增 +${addedCount} 人（本页 ${newBatch.length} 人）`
-    : `已去重（本页 ${newBatch.length} 人均在池中）`;
-
-  renderList();
-}
-
 // 主动触发当前页扫描
 async function triggerScan() {
-  const config = getConfigFromUI();
+  const config = syncConfigToStorage();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.url || !tab.url.includes('51job.com')) {
     batchTip.textContent = '未检测到前程无忧页面';
@@ -66,10 +59,6 @@ async function triggerScan() {
   chrome.tabs.sendMessage(tab.id, { type: 'SCAN_PAGE', config }, (response) => {
     if (chrome.runtime.lastError) {
       batchTip.textContent = '请先刷新前程无忧网页';
-      return;
-    }
-    if (response && response.candidates) {
-      mergeCandidates(response.candidates);
     }
   });
 }
@@ -80,26 +69,10 @@ function clearPool() {
   if (!confirm(`确定要清空当前已累计的 ${candidatePool.length} 位候选人吗？`)) return;
 
   candidatePool = [];
-  chrome.storage.local.set({ candidatePool: [] });
+  chrome.storage.local.set({ candidatePool: [], lastBatchMeta: null });
   batchTip.textContent = '池子已清空';
   renderList();
 }
-
-// 接收 content.js 翻页自动推送过来的新数据
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type === 'AUTO_COLLECTED_BATCH' && msg.candidates) {
-    mergeCandidates(msg.candidates);
-  }
-});
-
-// 同步通知当前页是否开启自动采集
-autoCollectToggle.addEventListener('change', async () => {
-  const config = getConfigFromUI();
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab && tab.url && tab.url.includes('51job.com')) {
-    chrome.tabs.sendMessage(tab.id, { type: 'UPDATE_CONFIG', config }).catch(() => {});
-  }
-});
 
 function getFilteredCandidates() {
   let list = [...candidatePool];
@@ -128,7 +101,7 @@ function renderList() {
   statsText.innerHTML = `累计去重: <span class="stats-highlight">${candidatePool.length}</span> 人 · 筛选显示: <span class="stats-highlight">${visible.length}</span> 人`;
 
   if (visible.length === 0) {
-    listContainer.innerHTML = `<div class="empty-state">暂无符合当前条件的候选人，<br/>尝试在左侧翻页或调整过滤条件。</div>`;
+    listContainer.innerHTML = `<div class="empty-state">暂无符合当前条件的候选人，<br/>在左侧直接点击“下一页”即可自动入池。</div>`;
     return;
   }
 
@@ -162,7 +135,6 @@ function renderList() {
     `;
   }).join('');
 
-  // 绑定定位事件（仅当候选人在当前浏览的这一页时可定位）
   document.querySelectorAll('.locate-btn').forEach(btn => {
     btn.addEventListener('click', async () => {
       const uid = decodeURIComponent(btn.getAttribute('data-uid'));
@@ -178,7 +150,6 @@ function renderList() {
   });
 }
 
-// 导出当前筛选结果为 CSV
 function exportToCSV() {
   const visible = getFilteredCandidates();
   if (visible.length === 0) {
@@ -239,5 +210,6 @@ function exportToCSV() {
 document.getElementById('btnScan').addEventListener('click', triggerScan);
 document.getElementById('btnExport').addEventListener('click', exportToCSV);
 document.getElementById('btnClear').addEventListener('click', clearPool);
+autoCollectToggle.addEventListener('change', syncConfigToStorage);
 [goodInput, badInput].forEach(el => el.addEventListener('change', triggerScan));
 [filter985211, filterUrgent, filterNoBad, sortByScore].forEach(el => el.addEventListener('change', renderList));
