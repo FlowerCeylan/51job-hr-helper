@@ -721,10 +721,15 @@ async function locateCandidateInPage(uid, openResume) {
     openResume: !!openResume,
     candidate: {
       uid: candidate.uid,
+      platformId: candidate.platformId || '',
       name: candidate.name,
       metaSummary: candidate.metaSummary || '',
       firstCompany: (candidate.works || [])[0]?.company || '',
+      firstJob: (candidate.works || [])[0]?.job || '',
       firstSchool: (candidate.educations || [])[0]?.school || '',
+      firstMajor: (candidate.educations || [])[0]?.major || '',
+      works: (candidate.works || []).slice(0, 3),
+      educations: (candidate.educations || []).slice(0, 2),
       scrollMeta: candidate.scrollMeta || null
     }
   };

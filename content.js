@@ -1,6 +1,6 @@
 (function initRinoHrHelper() {
   const runtimeId = chrome.runtime?.id || 'local';
-  const scriptToken = `${runtimeId}:1.1.0`;
+  const scriptToken = `${runtimeId}:1.1.0-strict-id`;
   if (window.__RINO_HR_HELPER_ACTIVE__ === scriptToken) return;
   if (typeof window.__RINO_CLEANUP__ === 'function') {
     try { window.__RINO_CLEANUP__(); } catch (_) {}
@@ -322,14 +322,19 @@
         skillSet.add(txt);
       });
 
+      const platformIdEl = outerCard.querySelector('[id^="no_interested_"]');
+      const platformIdMatch = platformIdEl?.id?.match(/^no_interested_(\d+)$/);
+      const platformId = platformIdMatch ? platformIdMatch[1] : '';
+
       return {
+        platformId,
         expectation,
         skillTags: Array.from(skillSet).slice(0, 12),
         contactStatus
       };
     } catch (err) {
       console.warn('[51job-hr-helper] 提取卡片外围字段失败，已降级跳过:', err);
-      return { expectation: '', skillTags: [], contactStatus: '' };
+      return { platformId: '', expectation: '', skillTags: [], contactStatus: '' };
     }
   }
 
@@ -459,7 +464,7 @@
     );
 
     const outerCard = findOuterCardContainer(card);
-    const { expectation, skillTags, contactStatus } = extractOuterFields(outerCard, card);
+    const { platformId, expectation, skillTags, contactStatus } = extractOuterFields(outerCard, card);
 
     const matchedGoodSet = new Set(domGood);
     const matchedBadSet = new Set(domBad);
@@ -502,6 +507,7 @@
 
     return {
       ...core,
+      platformId,
       expectation,
       skillTags,
       contactStatus,
@@ -640,55 +646,110 @@
 
   // ==================== 虚拟列表寻址、定位与模拟点击 ====================
 
+  function getCardPlatformId(card) {
+    const outerCard = findOuterCardContainer(card);
+    const el = outerCard?.querySelector('[id^="no_interested_"]');
+    const m = el?.id?.match(/^no_interested_(\d+)$/);
+    return m ? m[1] : '';
+  }
+
+  // 严格身份核验与多特征查找（严禁仅凭昵称/姓氏匹配，防止“李先生/张先生”误开错人）
   function findCardElement(candidateInfo) {
     const uid = candidateInfo?.uid || '';
-    if (uid) {
-      const direct = document.querySelector(`[data-rino-uid="${CSS.escape(uid)}"]`);
-      if (direct) return { card: direct, matchedBy: 'uid-attr' };
+    const targetPlatformId = String(candidateInfo?.platformId || '').trim();
+    const targetName = normalizeSpace(candidateInfo?.name || '');
+    const cards = Array.from(document.querySelectorAll('.info_content'));
+    if (cards.length === 0) return null;
+
+    // 1. 优先核验平台唯一简历 ID（no_interested_<id>），100% 精准防同名
+    if (targetPlatformId) {
+      for (const card of cards) {
+        if (getCardPlatformId(card) === targetPlatformId) {
+          const core = extractCardCoreFields(card);
+          if (!targetName || core.name === targetName) {
+            if (uid) card.setAttribute('data-rino-uid', uid);
+            return { card, matchedBy: 'platform-id' };
+          }
+        }
+      }
     }
 
-    const cards = Array.from(document.querySelectorAll('.info_content'));
-    if (cards.length === 0 || !candidateInfo?.name) return null;
+    // 2. 检查 data-rino-uid 缓存属性时，必须现场重算核验，防止 Vue 节点原地复用导致张冠李戴
+    if (uid) {
+      const direct = document.querySelector(`[data-rino-uid="${CSS.escape(uid)}"]`);
+      if (direct) {
+        const directCore = extractCardCoreFields(direct);
+        if (directCore.uid === uid && (!targetName || directCore.name === targetName)) {
+          return { card: direct, matchedBy: 'uid-verified' };
+        }
+        direct.removeAttribute('data-rino-uid');
+      }
+    }
 
-    const targetName = normalizeSpace(candidateInfo.name);
+    if (!targetName) return null;
+
     const targetMeta = normalizeSpace(candidateInfo.metaSummary || '');
     const targetCompany = normalizeSpace(candidateInfo.firstCompany || '');
+    const targetJob = normalizeSpace(candidateInfo.firstJob || '');
     const targetSchool = normalizeSpace(candidateInfo.firstSchool || '');
+    const targetMajor = normalizeSpace(candidateInfo.firstMajor || '');
+    const targetWorksSig = (candidateInfo.works || [])
+      .map(w => `${normalizeSpace(w.company)}|${normalizeSpace(w.job)}|${normalizeSpace(w.time)}`)
+      .filter(Boolean)
+      .join(';;');
+    const targetEdusSig = (candidateInfo.educations || [])
+      .map(e => `${normalizeSpace(e.school)}|${normalizeSpace(e.major)}`)
+      .filter(Boolean)
+      .join(';;');
 
-    const nameMatchedCards = [];
+    let bestMatch = null;
+    let bestScore = 0;
+    let tiedBest = false;
+
     for (const card of cards) {
       const core = extractCardCoreFields(card);
       if (!core.name) continue;
 
+      // 3. 现场重算全量指纹 UID 精确匹配（姓名 + 基本信息 + 全部工作 + 全部学历哈希）
       if (uid && core.uid && core.uid === uid) {
         card.setAttribute('data-rino-uid', uid);
         return { card, matchedBy: 'uid-recomputed' };
       }
 
-      const nameMatched = core.name === targetName || core.name.includes(targetName) || targetName.includes(core.name);
-      if (!nameMatched) continue;
-      nameMatchedCards.push(card);
+      // 必须姓名完全相等，绝不做模糊包含匹配，也不做孤立姓名兜底
+      if (core.name !== targetName) continue;
 
+      let matchScore = 0;
       const firstCompany = core.works[0]?.company || '';
+      const firstJob = core.works[0]?.job || '';
       const firstSchool = core.educations[0]?.school || '';
-      const metaHit = targetMeta && core.metaSummary && (
-        core.metaSummary === targetMeta ||
-        core.metaSummary.includes(targetMeta) ||
-        targetMeta.includes(core.metaSummary)
-      );
-      const companyHit = targetCompany && firstCompany && firstCompany === targetCompany;
-      const schoolHit = targetSchool && firstSchool && firstSchool === targetSchool;
+      const firstMajor = core.educations[0]?.major || '';
+      const worksSig = core.works.map(w => `${w.company}|${w.job}|${w.time}`).filter(Boolean).join(';;');
+      const edusSig = core.educations.map(e => `${e.school}|${e.major}`).filter(Boolean).join(';;');
 
-      if (metaHit || companyHit || schoolHit) {
-        if (uid) card.setAttribute('data-rino-uid', uid);
-        return { card, matchedBy: 'name-feature' };
+      if (targetWorksSig && worksSig && worksSig === targetWorksSig) matchScore += 8;
+      if (targetEdusSig && edusSig && edusSig === targetEdusSig) matchScore += 6;
+      if (targetMeta && core.metaSummary && core.metaSummary === targetMeta) matchScore += 4;
+      if (targetCompany && firstCompany && firstCompany === targetCompany) matchScore += 4;
+      if (targetJob && firstJob && firstJob === targetJob) matchScore += 3;
+      if (targetSchool && firstSchool && firstSchool === targetSchool) matchScore += 4;
+      if (targetMajor && firstMajor && firstMajor === targetMajor) matchScore += 3;
+
+      if (matchScore > bestScore) {
+        bestScore = matchScore;
+        bestMatch = card;
+        tiedBest = false;
+      } else if (matchScore > 0 && matchScore === bestScore) {
+        tiedBest = true;
       }
     }
 
-    if (nameMatchedCards.length === 1) {
-      if (uid) nameMatchedCards[0].setAttribute('data-rino-uid', uid);
-      return { card: nameMatchedCards[0], matchedBy: 'unique-name' };
+    // 仅当多维核心经历高度一致（>= 7 分且无同分歧义）时才认为命中，否则宁可继续滚动或提示未找到，绝不误开他人简历
+    if (bestMatch && bestScore >= 7 && !tiedBest) {
+      if (uid) bestMatch.setAttribute('data-rino-uid', uid);
+      return { card: bestMatch, matchedBy: `multi-feature(${bestScore})` };
     }
+
     return null;
   }
 
@@ -755,6 +816,24 @@
     let opened = false;
     if (msg.openResume) {
       await new Promise(r => setTimeout(r, 220));
+      // 点击前二次核验，避免等待动画期间 Vue 虚拟列表复用该 DOM 节点导致误点他人
+      const finalCore = extractCardCoreFields(found.card);
+      const finalPlatformId = getCardPlatformId(found.card);
+      const targetPid = String(candidateInfo.platformId || '').trim();
+      const targetUid = candidateInfo.uid || '';
+      const stillSamePerson =
+        (targetPid && finalPlatformId === targetPid) ||
+        (targetUid && finalCore.uid === targetUid) ||
+        (found.matchedBy.startsWith('multi-feature(') && finalCore.name === normalizeSpace(candidateInfo.name || ''));
+
+      if (!stillSamePerson) {
+        return {
+          success: false,
+          opened: false,
+          totalCardsOnPage,
+          error: '页面列表刚刚发生滚动刷新，已阻止误点击'
+        };
+      }
       const nameEl = found.card.querySelector('.firstline .name') || found.card.querySelector('.name');
       if (nameEl) {
         nameEl.click();
