@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "前程无忧 HR 筛人助手",
+  "version": "1.0.0",
+  "description": "自动提取前程无忧人才搜索卡片信息、关键词高亮、智能打分与一键导出 CSV",
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "*://*.51job.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "打开 HR 筛人助手"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.51job.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

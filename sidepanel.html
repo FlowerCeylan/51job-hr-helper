@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>前程无忧 HR 筛人助手</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #f8fafc;
+      color: #1e293b;
+      font-size: 13px;
+      line-height: 1.5;
+      padding: 12px;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .header h1 {
+      font-size: 16px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+    .btn-group {
+      display: flex;
+      gap: 6px;
+    }
+    button {
+      cursor: pointer;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      transition: all 0.15s;
+    }
+    .btn-primary {
+      background: #2563eb;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-success {
+      background: #10b981;
+      color: #fff;
+    }
+    .btn-success:hover { background: #059669; }
+    .btn-outline {
+      background: #fff;
+      color: #475569;
+      border: 1px solid #cbd5e1;
+    }
+    .btn-outline:hover { background: #f1f5f9; }
+
+    .config-box {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .field {
+      margin-bottom: 8px;
+    }
+    .field:last-child { margin-bottom: 0; }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #475569;
+      margin-bottom: 4px;
+    }
+    .field input {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .field input:focus {
+      outline: none;
+      border-color: #2563eb;
+    }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      background: #fff;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid #e2e8f0;
+      margin-bottom: 10px;
+    }
+    .filters label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px;
+    }
+
+    .stats-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: #64748b;
+      margin-bottom: 8px;
+      padding: 0 2px;
+    }
+
+    .candidate-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .card:hover {
+      border-color: #93c5fd;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+    }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+    }
+    .card-name {
+      font-weight: 700;
+      font-size: 14px;
+      color: #0f172a;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tag {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-weight: 500;
+    }
+    .tag-score { background: #eff6ff; color: #1d4ed8; font-weight: 700; }
+    .tag-score.high { background: #ecfdf5; color: #047857; }
+    .tag-score.bad { background: #fef2f2; color: #b91c1c; }
+    .tag-urgent { background: #fff7ed; color: #c2410c; }
+    .tag-211 { background: #f3e8ff; color: #7e22ce; }
+
+    .meta-line {
+      color: #475569;
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    .edu-line, .work-line {
+      font-size: 12px;
+      color: #334155;
+      margin-top: 3px;
+    }
+    .work-line {
+      color: #475569;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kw-hit {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #059669;
+    }
+    .kw-bad {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #dc2626;
+    }
+    .empty-state {
+      text-align: center;
+      padding: 32px 16px;
+      color: #94a3b8;
+      background: #fff;
+      border-radius: 8px;
+      border: 1px dashed #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>🎯 51job 筛人工作台</h1>
+    <div class="btn-group">
+      <button id="btnScan" class="btn-primary">刷新采集</button>
+      <button id="btnExport" class="btn-success">导出 CSV</button>
+    </div>
+  </div>
+
+  <div class="config-box">
+    <div class="field">
+      <label>✅ 加分关键词（逗号分隔，自动高亮并加分）</label>
+      <input id="goodInput" type="text" placeholder="例如: 高分子, 材料, 发泡, 化工, 工艺, 211" />
+    </div>
+    <div class="field">
+      <label>🚫 排除/预警词（逗号分隔，标红并扣分）</label>
+      <input id="badInput" type="text" placeholder="例如: 外包, 销售, 保险" />
+    </div>
+  </div>
+
+  <div class="filters">
+    <label><input type="checkbox" id="filter985211" /> 仅看 985/211</label>
+    <label><input type="checkbox" id="filterUrgent" /> 急切/刚刚活跃</label>
+    <label><input type="checkbox" id="filterNoBad" checked /> 隐藏命中排除词</label>
+    <label><input type="checkbox" id="sortByScore" checked /> 按匹配分排序</label>
+  </div>
+
+  <div class="stats-bar">
+    <span id="statsText">当前采集: 0 人</span>
+    <span id="tipText">提示：翻页后点“刷新采集”</span>
+  </div>
+
+  <div id="candidateList" class="candidate-list">
+    <div class="empty-state">
+      请先打开前程无忧“人才搜索”列表页，<br/>然后点击右上角 <b>刷新采集</b> 按钮。
+    </div>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>
