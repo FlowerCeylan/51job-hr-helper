@@ -56,6 +56,68 @@
     .btn-outline:hover:not(:disabled) { background: #f1f5f9; }
     .btn-xs { padding: 3px 7px; font-size: 11px; }
 
+    /* 顶部使用说明书 */
+    .guide-box {
+      background: #ffffff;
+      border: 1px solid #bfdbfe;
+      border-radius: 8px;
+      margin-bottom: 8px;
+      overflow: hidden;
+    }
+    .guide-box summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 10px;
+      background: #eff6ff;
+      color: #1e40af;
+      font-size: 12px;
+      font-weight: 700;
+      user-select: none;
+    }
+    .guide-box summary::-webkit-details-marker { display: none; }
+    .guide-toggle-hint {
+      font-size: 11px;
+      font-weight: 500;
+      color: #3b82f6;
+    }
+    .guide-box[open] .guide-toggle-hint::after { content: '收起 ▲'; }
+    .guide-box:not([open]) .guide-toggle-hint::after { content: '展开 ▼'; }
+    .guide-content {
+      padding: 8px 10px 10px;
+      font-size: 12px;
+      color: #334155;
+      border-top: 1px solid #dbeafe;
+    }
+    .guide-section { margin-bottom: 7px; }
+    .guide-section:last-child { margin-bottom: 0; }
+    .guide-title {
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 3px;
+      font-size: 12px;
+    }
+    .guide-list {
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .guide-list li {
+      word-break: break-word;
+    }
+    .guide-note {
+      margin-top: 6px;
+      padding: 5px 7px;
+      border-radius: 5px;
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
+      color: #166534;
+      font-size: 11px;
+    }
+
     .config-box {
       background: #fff;
       border: 1px solid #e2e8f0;
@@ -198,6 +260,14 @@
       font-weight: 700;
       color: #d97706;
     }
+    .batch-tip {
+      font-size: 12px;
+      color: #475569;
+      word-break: break-word;
+    }
+    .batch-tip.tip-success { color: #047857; font-weight: 600; }
+    .batch-tip.tip-warn { color: #b45309; font-weight: 600; }
+    .batch-tip.tip-error { color: #b91c1c; font-weight: 600; }
 
     .candidate-list {
       display: flex;
@@ -317,11 +387,15 @@
     .kw-bad { margin-top: 4px; font-size: 11px; color: #dc2626; }
     .empty-state {
       text-align: center;
-      padding: 32px 16px;
-      color: #94a3b8;
+      padding: 26px 14px;
+      color: #64748b;
       background: #fff;
       border-radius: 8px;
       border: 1px dashed #cbd5e1;
+      font-size: 12px;
+    }
+    .empty-actions {
+      margin-top: 10px;
     }
   </style>
 </head>
@@ -333,6 +407,35 @@
       <button id="btnClear" class="btn-danger">清空池子</button>
     </div>
   </div>
+
+  <details id="guideBox" class="guide-box" open>
+    <summary>
+      <span>📖 使用说明书（新手必看）</span>
+      <span class="guide-toggle-hint"></span>
+    </summary>
+    <div class="guide-content">
+      <div class="guide-section">
+        <div class="guide-title">一、3 步快速开始</div>
+        <ol class="guide-list">
+          <li>打开前程无忧企业版（<b>ehire.51job.com</b>），进入<b>「人才搜索」</b>列表页并等待简历卡片加载完成。</li>
+          <li>在下方选择或新建<b>岗位方案</b>，配置加分关键词（绿标）与排除词（红标删除线）。</li>
+          <li>点击右上角<b>「采集本页」</b>入池；保持勾选<b>「翻页自动累加采集」</b>，在左侧翻页即可自动去重累加。</li>
+        </ol>
+      </div>
+      <div class="guide-section">
+        <div class="guide-title">二、评分与核心功能</div>
+        <ul class="guide-list">
+          <li><b>评分规则</b>：基础 60 分；命中加分词 <b>+10/个</b>、排除词 <b>-25/个</b>；985/211/双一流 <b>+8</b>、求职急切 <b>+5</b>、精选人才 <b>+5</b>（满分 100）。</li>
+          <li><b>多岗位切换</b>：切换岗位预设会自动重算池内全部候选人分数并重新高亮当前页。</li>
+          <li><b>打标与定位</b>：卡片右侧可标 <b>⭐ 重点意向</b> / <b>✕ 忽略</b>；点<b>「定位」</b>可快速滚动到原网页对应卡片。</li>
+          <li><b>导出 CSV</b>：支持导出「当前全部筛选结果」或「仅 ⭐ 重点意向」，自带 UTF-8 BOM，Excel / WPS / 飞书多维表格直接打开无乱码。</li>
+        </ul>
+      </div>
+      <div class="guide-note">
+        🔒 <b>安全与排查提示</b>：纯本地 DOM 读取，无后台爬虫请求，数据仅存于本机。若更新插件后点击「采集本页」无数据，插件会自动重新注入脚本；如仍提示未找到卡片，请确认处于「人才搜索」列表页或刷新一次 51job 网页。
+      </div>
+    </div>
+  </details>
 
   <div class="config-box">
     <div class="preset-row">
@@ -379,7 +482,7 @@
 
   <div class="stats-bar">
     <span id="statsText">人才池累计: <span class="stats-highlight">0</span> 人</span>
-    <span id="batchTip">等待翻页或点击采集...</span>
+    <span id="batchTip" class="batch-tip">等待翻页或点击采集...</span>
   </div>
 
   <div id="candidateList" class="candidate-list">

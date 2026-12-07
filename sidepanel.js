@@ -24,6 +24,8 @@ const DEFAULT_PRESETS = [
   }
 ];
 
+const guideBox = document.getElementById('guideBox');
+const btnScan = document.getElementById('btnScan');
 const presetSelect = document.getElementById('presetSelect');
 const btnAddPreset = document.getElementById('btnAddPreset');
 const btnRenamePreset = document.getElementById('btnRenamePreset');
@@ -43,6 +45,11 @@ const exportScope = document.getElementById('exportScope');
 const listContainer = document.getElementById('candidateList');
 const statsText = document.getElementById('statsText');
 const batchTip = document.getElementById('batchTip');
+
+function setBatchTip(text, tone = '') {
+  batchTip.textContent = text;
+  batchTip.className = 'batch-tip' + (tone ? ` tip-${tone}` : '');
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -86,6 +93,43 @@ function clampScore(val) {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
+function sendTabMessage(tabId, payload) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, payload, (response) => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, error: chrome.runtime.lastError.message });
+      } else {
+        resolve({ ok: true, response });
+      }
+    });
+  });
+}
+
+// 发送消息给页面脚本；若扩展重载导致旧标签页失联，自动注入 content.js 并重试
+async function sendMessageWithAutoInject(tabId, payload) {
+  const firstTry = await sendTabMessage(tabId, payload);
+  if (firstTry.ok) return firstTry;
+
+  const needInject =
+    (firstTry.error || '').includes('Receiving end does not exist') ||
+    (firstTry.error || '').includes('Could not establish connection');
+
+  if (!needInject || !chrome.scripting) {
+    return firstTry;
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['content.js']
+    });
+    await new Promise(r => setTimeout(r, 120));
+    return await sendTabMessage(tabId, payload);
+  } catch (err) {
+    return { ok: false, error: err?.message || firstTry.error };
+  }
+}
+
 // 切换岗位或修改关键词后，同步重算人才池中已采集候选人的匹配分
 function recalculatePoolScores(goodKeywords, badKeywords) {
   if (candidatePool.length === 0) return;
@@ -125,10 +169,14 @@ function recalculatePoolScores(goodKeywords, badKeywords) {
   chrome.storage.local.set({ candidatePool });
 }
 
-// 初始化加载配置、多岗位预设、人工标记与人才池
+// 初始化加载配置、多岗位预设、说明书折叠状态、人工标记与人才池
 chrome.storage.local.get(
-  ['jdPresets', 'activePresetId', 'goodKeywords', 'badKeywords', 'autoCollect', 'minScore', 'candidatePool', 'candidateMarks'],
+  ['jdPresets', 'activePresetId', 'goodKeywords', 'badKeywords', 'autoCollect', 'minScore', 'candidatePool', 'candidateMarks', 'guideOpen'],
   (res) => {
+    if (typeof res.guideOpen === 'boolean') {
+      guideBox.open = res.guideOpen;
+    }
+
     if (Array.isArray(res.jdPresets) && res.jdPresets.length > 0) {
       jdPresets = res.jdPresets;
       activePresetId = res.activePresetId && jdPresets.some(p => p.id === res.activePresetId)
@@ -140,7 +188,6 @@ chrome.storage.local.get(
         goodKeywords: [...p.goodKeywords],
         badKeywords: [...p.badKeywords]
       }));
-      // 平滑迁移老版本已保存的自定义关键词到首个预设
       if (Array.isArray(res.goodKeywords) && res.goodKeywords.length > 0) {
         jdPresets[0].goodKeywords = res.goodKeywords;
       }
@@ -163,7 +210,7 @@ chrome.storage.local.get(
     candidatePool = Array.isArray(res.candidatePool) ? res.candidatePool : [];
 
     renderList();
-    triggerScan();
+    triggerScan(false);
   }
 );
 
@@ -180,9 +227,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes.lastBatchMeta && changes.lastBatchMeta.newValue) {
     const { pageCount, addedCount } = changes.lastBatchMeta.newValue;
-    batchTip.textContent = addedCount > 0
-      ? `✨ 自动新增 +${addedCount} 人（本页 ${pageCount} 人）`
-      : `已去重（本页 ${pageCount} 人均在池中）`;
+    setBatchTip(
+      addedCount > 0
+        ? `✨ 自动新增 +${addedCount} 人（本页 ${pageCount} 人）`
+        : `已去重（本页 ${pageCount} 人均在池中）`,
+      addedCount > 0 ? 'success' : ''
+    );
   }
 });
 
@@ -207,20 +257,68 @@ function syncConfigToStorage() {
   return { goodKeywords, badKeywords, autoCollect };
 }
 
-// 主动触发当前页扫描
-async function triggerScan() {
+// 主动触发当前页扫描（支持失联自动重注入与完整状态诊断）
+async function triggerScan(isManual = true) {
   const config = syncConfigToStorage();
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url || !tab.url.includes('51job.com')) {
-    batchTip.textContent = '未检测到前程无忧页面';
-    return;
+  if (isManual) {
+    btnScan.disabled = true;
+    btnScan.textContent = '采集中...';
+    setBatchTip('正在扫描当前页简历卡片...');
   }
 
-  chrome.tabs.sendMessage(tab.id, { type: 'SCAN_PAGE', config }, () => {
-    if (chrome.runtime.lastError) {
-      batchTip.textContent = '请先刷新前程无忧网页';
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab) {
+      setBatchTip('未检测到当前活动标签页', 'warn');
+      return;
     }
-  });
+    if (tab.url && !tab.url.includes('51job.com')) {
+      setBatchTip('当前标签页不是前程无忧页面（请切回 ehire.51job.com）', 'warn');
+      return;
+    }
+
+    const result = await sendMessageWithAutoInject(tab.id, { type: 'SCAN_PAGE', config });
+    if (!result.ok) {
+      setBatchTip('无法连接页面脚本，请刷新前程无忧网页后重试', 'error');
+      return;
+    }
+
+    const resp = result.response;
+    if (!resp) {
+      setBatchTip('页面未返回采集结果，请刷新前程无忧网页后重试', 'error');
+      return;
+    }
+    if (resp.error) {
+      setBatchTip(`采集异常：${resp.error}`, 'error');
+      return;
+    }
+
+    if (resp.count === 0) {
+      setBatchTip('本页未检测到候选人卡片（请确认位于“人才搜索”列表页且列表已加载）', 'warn');
+      return;
+    }
+
+    // 主动同步读取一次 storage，确保即使未触发 onChanged 也能立刻展示最新池子
+    chrome.storage.local.get(['candidatePool'], (res) => {
+      if (Array.isArray(res.candidatePool)) {
+        candidatePool = res.candidatePool;
+        renderList();
+      }
+    });
+
+    const added = resp.addedCount || 0;
+    setBatchTip(
+      added > 0
+        ? `✨ 采集完成：新增 +${added} 人（本页 ${resp.count} 人）`
+        : `采集完成：本页 ${resp.count} 人均已在池中（已刷新打分）`,
+      'success'
+    );
+  } finally {
+    if (isManual) {
+      btnScan.disabled = false;
+      btnScan.textContent = '采集本页';
+    }
+  }
 }
 
 // 切换岗位方案
@@ -232,8 +330,8 @@ function handlePresetChange() {
   const config = syncConfigToStorage();
   recalculatePoolScores(config.goodKeywords, config.badKeywords);
   renderList();
-  triggerScan();
-  batchTip.textContent = `已切换岗位：${preset.name}`;
+  triggerScan(false);
+  setBatchTip(`已切换岗位：${preset.name}`, 'success');
 }
 
 function handleAddPreset() {
@@ -251,7 +349,7 @@ function handleAddPreset() {
   renderPresetSelect();
   applyPresetToInputs(newPreset);
   syncConfigToStorage();
-  batchTip.textContent = `已新建岗位方案：${trimmed}`;
+  setBatchTip(`已新建岗位方案：${trimmed}`, 'success');
 }
 
 function handleRenamePreset() {
@@ -262,7 +360,7 @@ function handleRenamePreset() {
   active.name = newName.trim();
   renderPresetSelect();
   syncConfigToStorage();
-  batchTip.textContent = `已重命名为：${active.name}`;
+  setBatchTip(`已重命名为：${active.name}`, 'success');
 }
 
 function handleDeletePreset() {
@@ -277,15 +375,15 @@ function handleDeletePreset() {
   const config = syncConfigToStorage();
   recalculatePoolScores(config.goodKeywords, config.badKeywords);
   renderList();
-  triggerScan();
-  batchTip.textContent = `已删除方案，当前：${getActivePreset().name}`;
+  triggerScan(false);
+  setBatchTip(`已删除方案，当前：${getActivePreset().name}`);
 }
 
 function handleKeywordsChange() {
   const config = syncConfigToStorage();
   recalculatePoolScores(config.goodKeywords, config.badKeywords);
   renderList();
-  triggerScan();
+  triggerScan(false);
 }
 
 function handleMinScoreUpdate(rawValue) {
@@ -294,6 +392,15 @@ function handleMinScoreUpdate(rawValue) {
   minScoreInput.value = String(score);
   chrome.storage.local.set({ minScore: score });
   renderList();
+}
+
+function resetFilters() {
+  filter985211.checked = false;
+  filterUrgent.checked = false;
+  filterNoBad.checked = false;
+  filterHideIgnored.checked = false;
+  filterStarOnly.checked = false;
+  handleMinScoreUpdate(0);
 }
 
 function toggleCandidateMark(uid, markType) {
@@ -314,7 +421,7 @@ function clearPool() {
   candidatePool = [];
   candidateMarks = {};
   chrome.storage.local.set({ candidatePool: [], candidateMarks: {}, lastBatchMeta: null });
-  batchTip.textContent = '池子已清空';
+  setBatchTip('池子已清空');
   renderList();
 }
 
@@ -365,7 +472,26 @@ function renderList() {
     `⭐ <span class="stats-star">${starredCount}</span>`;
 
   if (visible.length === 0) {
-    listContainer.innerHTML = `<div class="empty-state">暂无符合当前条件的候选人，<br/>可调低最低分阈值或翻页继续采集。</div>`;
+    if (candidatePool.length > 0) {
+      listContainer.innerHTML = `
+        <div class="empty-state">
+          人才池已有 <b>${candidatePool.length}</b> 人，但全部被当前筛选条件过滤。<br/>
+          可调低最低分或取消部分勾选查看。
+          <div class="empty-actions">
+            <button id="btnResetFilters" class="btn-outline btn-xs">一键重置筛选条件</button>
+          </div>
+        </div>
+      `;
+      const resetBtn = document.getElementById('btnResetFilters');
+      if (resetBtn) resetBtn.addEventListener('click', resetFilters);
+    } else {
+      listContainer.innerHTML = `
+        <div class="empty-state">
+          人才池暂无数据。<br/>
+          请在前程无忧“人才搜索”列表页点击上方<b>「采集本页」</b>，或直接翻页自动入池。
+        </div>
+      `;
+    }
     return;
   }
 
@@ -432,11 +558,10 @@ function renderList() {
       const uid = decodeURIComponent(btn.getAttribute('data-uid'));
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab) {
-        chrome.tabs.sendMessage(tab.id, { type: 'SCROLL_TO_CARD', uid }, (res) => {
-          if (chrome.runtime.lastError || !res || !res.success) {
-            batchTip.textContent = '该候选人不在当前展示页';
-          }
-        });
+        const res = await sendMessageWithAutoInject(tab.id, { type: 'SCROLL_TO_CARD', uid });
+        if (!res.ok || !res.response || !res.response.success) {
+          setBatchTip('该候选人不在当前展示页', 'warn');
+        }
       }
     });
   });
@@ -521,7 +646,11 @@ function exportToCSV() {
 }
 
 // 事件绑定
-document.getElementById('btnScan').addEventListener('click', triggerScan);
+guideBox.addEventListener('toggle', () => {
+  chrome.storage.local.set({ guideOpen: guideBox.open });
+});
+
+btnScan.addEventListener('click', () => triggerScan(true));
 document.getElementById('btnExport').addEventListener('click', exportToCSV);
 document.getElementById('btnClear').addEventListener('click', clearPool);
 
