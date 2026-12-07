@@ -1,52 +1,108 @@
-let allCandidates = [];
+let candidatePool = [];
 
 const goodInput = document.getElementById('goodInput');
 const badInput = document.getElementById('badInput');
+const autoCollectToggle = document.getElementById('autoCollectToggle');
 const filter985211 = document.getElementById('filter985211');
 const filterUrgent = document.getElementById('filterUrgent');
 const filterNoBad = document.getElementById('filterNoBad');
 const sortByScore = document.getElementById('sortByScore');
 const listContainer = document.getElementById('candidateList');
 const statsText = document.getElementById('statsText');
+const batchTip = document.getElementById('batchTip');
 
-// 初始化加载配置
-chrome.storage.local.get(['goodKeywords', 'badKeywords'], (res) => {
+// 初始化加载配置和已保存的人才池
+chrome.storage.local.get(['goodKeywords', 'badKeywords', 'autoCollect', 'candidatePool'], (res) => {
   const defaultGood = ['高分子', '材料', '发泡', '化工', '工艺', '211', '985'];
   const defaultBad = ['外包', '销售', '保险'];
   goodInput.value = (res.goodKeywords || defaultGood).join(', ');
   badInput.value = (res.badKeywords || defaultBad).join(', ');
+  autoCollectToggle.checked = typeof res.autoCollect === 'boolean' ? res.autoCollect : true;
+  candidatePool = res.candidatePool || [];
+
+  renderList();
   triggerScan();
 });
 
 function getConfigFromUI() {
   const goodKeywords = goodInput.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
   const badKeywords = badInput.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
-  chrome.storage.local.set({ goodKeywords, badKeywords });
-  return { goodKeywords, badKeywords };
+  const autoCollect = autoCollectToggle.checked;
+  chrome.storage.local.set({ goodKeywords, badKeywords, autoCollect });
+  return { goodKeywords, badKeywords, autoCollect };
 }
 
+// 合并新抓取的候选人并自动去重
+function mergeCandidates(newBatch) {
+  if (!Array.isArray(newBatch) || newBatch.length === 0) return;
+
+  const beforeCount = candidatePool.length;
+  const poolMap = new Map(candidatePool.map(item => [item.uid, item]));
+
+  newBatch.forEach(item => {
+    poolMap.set(item.uid, item);
+  });
+
+  candidatePool = Array.from(poolMap.values());
+  const addedCount = candidatePool.length - beforeCount;
+
+  chrome.storage.local.set({ candidatePool });
+  batchTip.textContent = addedCount > 0
+    ? `✨ 新增 +${addedCount} 人（本页 ${newBatch.length} 人）`
+    : `已去重（本页 ${newBatch.length} 人均在池中）`;
+
+  renderList();
+}
+
+// 主动触发当前页扫描
 async function triggerScan() {
   const config = getConfigFromUI();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.url || !tab.url.includes('51job.com')) {
-    statsText.textContent = '未检测到前程无忧页面';
+    batchTip.textContent = '未检测到前程无忧页面';
     return;
   }
 
   chrome.tabs.sendMessage(tab.id, { type: 'SCAN_PAGE', config }, (response) => {
     if (chrome.runtime.lastError) {
-      statsText.textContent = '请先刷新一下前程无忧网页再试';
+      batchTip.textContent = '请先刷新前程无忧网页';
       return;
     }
     if (response && response.candidates) {
-      allCandidates = response.candidates;
-      renderList();
+      mergeCandidates(response.candidates);
     }
   });
 }
 
+// 清空累加池
+function clearPool() {
+  if (candidatePool.length === 0) return;
+  if (!confirm(`确定要清空当前已累计的 ${candidatePool.length} 位候选人吗？`)) return;
+
+  candidatePool = [];
+  chrome.storage.local.set({ candidatePool: [] });
+  batchTip.textContent = '池子已清空';
+  renderList();
+}
+
+// 接收 content.js 翻页自动推送过来的新数据
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === 'AUTO_COLLECTED_BATCH' && msg.candidates) {
+    mergeCandidates(msg.candidates);
+  }
+});
+
+// 同步通知当前页是否开启自动采集
+autoCollectToggle.addEventListener('change', async () => {
+  const config = getConfigFromUI();
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tab && tab.url && tab.url.includes('51job.com')) {
+    chrome.tabs.sendMessage(tab.id, { type: 'UPDATE_CONFIG', config }).catch(() => {});
+  }
+});
+
 function getFilteredCandidates() {
-  let list = [...allCandidates];
+  let list = [...candidatePool];
 
   if (filter985211.checked) {
     list = list.filter(c =>
@@ -69,10 +125,10 @@ function getFilteredCandidates() {
 
 function renderList() {
   const visible = getFilteredCandidates();
-  statsText.textContent = `当前页共 ${allCandidates.length} 人 · 符合筛选 ${visible.length} 人`;
+  statsText.innerHTML = `累计去重: <span class="stats-highlight">${candidatePool.length}</span> 人 · 筛选显示: <span class="stats-highlight">${visible.length}</span> 人`;
 
   if (visible.length === 0) {
-    listContainer.innerHTML = `<div class="empty-state">当前筛选条件下暂无匹配的候选人</div>`;
+    listContainer.innerHTML = `<div class="empty-state">暂无符合当前条件的候选人，<br/>尝试在左侧翻页或调整过滤条件。</div>`;
     return;
   }
 
@@ -95,7 +151,7 @@ function renderList() {
             <span class="tag tag-score ${scoreClass}">${c.score}分</span>
             ${c.jobStatus ? `<span class="tag tag-urgent">${c.jobStatus}</span>` : ''}
           </div>
-          <button class="btn-outline locate-btn" data-id="${c.cardId}">定位卡片</button>
+          <button class="btn-outline locate-btn" data-uid="${encodeURIComponent(c.uid)}">定位当前页</button>
         </div>
         <div class="meta-line">${c.metaSummary} ${c.activeStatus ? `· 🟢 ${c.activeStatus}` : ''}</div>
         ${eduHtml}
@@ -106,23 +162,27 @@ function renderList() {
     `;
   }).join('');
 
-  // 绑定定位事件
+  // 绑定定位事件（仅当候选人在当前浏览的这一页时可定位）
   document.querySelectorAll('.locate-btn').forEach(btn => {
     btn.addEventListener('click', async () => {
-      const cardId = btn.getAttribute('data-id');
+      const uid = decodeURIComponent(btn.getAttribute('data-uid'));
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab) {
-        chrome.tabs.sendMessage(tab.id, { type: 'SCROLL_TO_CARD', cardId });
+        chrome.tabs.sendMessage(tab.id, { type: 'SCROLL_TO_CARD', uid }, (res) => {
+          if (!res || !res.success) {
+            batchTip.textContent = '该候选人不在当前展示页';
+          }
+        });
       }
     });
   });
 }
 
-// 导出当前筛选结果为 CSV（带 UTF-8 BOM，Excel/WPS/飞书多维表格直接打开无乱码）
+// 导出当前筛选结果为 CSV
 function exportToCSV() {
   const visible = getFilteredCandidates();
   if (visible.length === 0) {
-    alert('当前没有可导出的候选人数据，请先点击“刷新采集”。');
+    alert('当前没有可导出的候选人数据。');
     return;
   }
 
@@ -170,7 +230,7 @@ function exportToCSV() {
   const a = document.createElement('a');
   const dateStr = new Date().toISOString().slice(0, 10);
   a.href = url;
-  a.download = `前程无忧初筛名单_${dateStr}.csv`;
+  a.download = `前程无忧跨页初筛名单_${visible.length}人_${dateStr}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -178,5 +238,6 @@ function exportToCSV() {
 // 事件绑定
 document.getElementById('btnScan').addEventListener('click', triggerScan);
 document.getElementById('btnExport').addEventListener('click', exportToCSV);
+document.getElementById('btnClear').addEventListener('click', clearPool);
 [goodInput, badInput].forEach(el => el.addEventListener('change', triggerScan));
 [filter985211, filterUrgent, filterNoBad, sortByScore].forEach(el => el.addEventListener('change', renderList));

@@ -55,13 +55,18 @@
 
 let currentConfig = {
   goodKeywords: ['高分子', '材料', '发泡', '化工', '工艺', '211', '985'],
-  badKeywords: ['外包', '销售', '保险']
+  badKeywords: ['外包', '销售', '保险'],
+  autoCollect: true
 };
 
+let isScanning = false;
+let autoScanTimer = null;
+
 // 从存储读取用户配置
-chrome.storage.local.get(['goodKeywords', 'badKeywords'], (res) => {
+chrome.storage.local.get(['goodKeywords', 'badKeywords', 'autoCollect'], (res) => {
   if (res.goodKeywords) currentConfig.goodKeywords = res.goodKeywords;
   if (res.badKeywords) currentConfig.badKeywords = res.badKeywords;
+  if (typeof res.autoCollect === 'boolean') currentConfig.autoCollect = res.autoCollect;
 });
 
 // 清除旧的高亮标记（保留原文本结构）
@@ -148,9 +153,6 @@ function highlightKeywords(root, goodList, badList) {
 
 // 解析单张候选人卡片 DOM
 function parseCandidateCard(card, index) {
-  const cardId = `rino-card-${index}`;
-  card.setAttribute('data-rino-id', cardId);
-
   // 清除旧高亮后重新计算
   clearHighlights(card);
   const { matchedGood, matchedBad } = highlightKeywords(
@@ -178,6 +180,7 @@ function parseCandidateCard(card, index) {
   const experience = metaSpans[1] || '';
   const degree = metaSpans[2] || '';
   const address = card.querySelector('.detail .address')?.textContent?.trim() || metaSpans[3] || '';
+  const metaSummary = metaTitle || metaSpans.join(' | ');
 
   // 3. 工作经历（过滤掉 display: none 和空占位节点）
   const workItems = Array.from(card.querySelectorAll('.userexperience li.work')).filter((li) => {
@@ -208,7 +211,13 @@ function parseCandidateCard(card, index) {
     return { time, school, major, schoolTag };
   });
 
-  // 5. 计算推荐匹配分（基础分 60，命中加分项 +10，精选人才 +5，急切求职 +5，命中排除词 -25）
+  // 生成全局唯一指纹（用于跨页自动去重）
+  const firstCompany = works[0]?.company || '';
+  const firstSchool = educations[0]?.school || '';
+  const uid = `${name}_${metaSummary}_${firstCompany}_${firstSchool}`.replace(/\s+/g, '');
+  card.setAttribute('data-rino-uid', uid);
+
+  // 5. 计算推荐匹配分
   let score = 60 + matchedGood.length * 10 - matchedBad.length * 25;
   if (isSelected) score += 5;
   if (jobStatus.includes('急切')) score += 5;
@@ -227,7 +236,7 @@ function parseCandidateCard(card, index) {
   }
 
   return {
-    cardId,
+    uid,
     name,
     activeStatus,
     jobStatus,
@@ -237,31 +246,95 @@ function parseCandidateCard(card, index) {
     experience,
     degree,
     address,
-    metaSummary: metaTitle || metaSpans.join(' | '),
+    metaSummary,
     works,
     educations,
     matchedGood,
     matchedBad,
-    score
+    score,
+    collectedAt: Date.now()
   };
 }
 
 // 扫描当前页面所有候选人卡片
 function scanAllCards() {
-  const cards = Array.from(document.querySelectorAll('.info_content'));
-  return cards.map((card, idx) => parseCandidateCard(card, idx));
+  isScanning = true;
+  try {
+    const cards = Array.from(document.querySelectorAll('.info_content'));
+    return cards.map((card, idx) => parseCandidateCard(card, idx));
+  } finally {
+    // 延迟释放锁，防止自身修改 DOM 触发 MutationObserver 死循环
+    setTimeout(() => { isScanning = false; }, 150);
+  }
 }
+
+// 监听 DOM 变化：实现翻页自动采集
+const observer = new MutationObserver((mutations) => {
+  if (isScanning || !currentConfig.autoCollect) return;
+
+  // 检查新增节点中是否包含候选人卡片或列表刷新
+  let hasCardChange = false;
+  for (const m of mutations) {
+    if (m.addedNodes.length > 0) {
+      for (const node of m.addedNodes) {
+        if (node.nodeType === 1 && (
+          node.classList?.contains('info_content') ||
+          node.querySelector?.('.info_content')
+        )) {
+          hasCardChange = true;
+          break;
+        }
+      }
+    }
+    if (hasCardChange) break;
+  }
+
+  if (hasCardChange) {
+    clearTimeout(autoScanTimer);
+    // 防抖 600ms，等待 Vue 完整渲染完本页 30 张卡片后统一抓取
+    autoScanTimer = setTimeout(() => {
+      const list = scanAllCards();
+      if (list.length > 0) {
+        chrome.runtime.sendMessage({
+          type: 'AUTO_COLLECTED_BATCH',
+          candidates: list
+        }).catch(() => {
+          // 侧边栏未打开时静默忽略通信报错，或者直接存入 storage
+          mergeIntoStorageDirectly(list);
+        });
+      }
+    }, 600);
+  }
+});
+
+// 当侧边栏未打开时，后台静默合并进 storage
+function mergeIntoStorageDirectly(newList) {
+  chrome.storage.local.get(['candidatePool'], (res) => {
+    const pool = res.candidatePool || [];
+    const map = new Map(pool.map(item => [item.uid, item]));
+    newList.forEach(item => map.set(item.uid, item));
+    chrome.storage.local.set({ candidatePool: Array.from(map.values()) });
+  });
+}
+
+observer.observe(document.body, {
+  childList: true,
+  subtree: true
+});
 
 // 监听来自 SidePanel 的指令
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'SCAN_PAGE') {
     if (msg.config) {
-      currentConfig = msg.config;
+      currentConfig = { ...currentConfig, ...msg.config };
     }
     const list = scanAllCards();
     sendResponse({ success: true, candidates: list, url: window.location.href });
+  } else if (msg.type === 'UPDATE_CONFIG') {
+    currentConfig = { ...currentConfig, ...msg.config };
+    sendResponse({ success: true });
   } else if (msg.type === 'SCROLL_TO_CARD') {
-    const target = document.querySelector(`[data-rino-id="${msg.cardId}"]`);
+    const target = document.querySelector(`[data-rino-uid="${CSS.escape(msg.uid)}"]`);
     if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       target.classList.add('rino-flash-highlight');
